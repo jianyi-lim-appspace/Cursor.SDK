@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>Cursor.SDK</AssemblyName>
+    <RootNamespace>Cursor.SDK</RootNamespace>
+
+    <!-- NuGet package metadata -->
+    <PackageId>Cursor.SDK</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Cursor.SDK Contributors</Authors>
+    <Company>Cursor.SDK</Company>
+    <Product>Cursor.SDK</Product>
+    <Description>
+      .NET SDK for programmatic control of the Cursor AI agent.
+      Wraps the Cursor CLI (cursor-agent) over stdio NDJSON.
+      Supports streaming responses, multi-turn sessions, tool-call
+      observation, and MCP server status events.
+    </Description>
+    <PackageTags>cursor;ai;sdk;cursor-ai;agent;llm;copilot;ndjson</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+    <RepositoryType>git</RepositoryType>
+
+    <!-- Symbol package for debugging -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.AI.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>Cursor.SDK.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+</Project>

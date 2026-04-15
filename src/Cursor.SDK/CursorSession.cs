@@ -39,6 +39,8 @@ public sealed class CursorSession : IAsyncDisposable
     // Tracks the last MCP tool call to enrich ACP events that only show "MCP: tool"
     private InProcessMcpServer.ToolCallInfo? _lastMcpToolStart;
     private InProcessMcpServer.ToolCallInfo? _lastMcpToolComplete;
+    private readonly SemaphoreSlim _mcpStartSignal = new(0, 1);
+    private readonly SemaphoreSlim _mcpCompleteSignal = new(0, 1);
 
     private volatile PermissionRequestHandler? _permissionHandler;
 
@@ -98,8 +100,16 @@ public sealed class CursorSession : IAsyncDisposable
         // Subscribe to MCP tool events to enrich ACP "MCP: tool" events
         if (_mcpToolServer is not null)
         {
-            _mcpToolServer.OnToolCallStarted += info => _lastMcpToolStart = info;
-            _mcpToolServer.OnToolCallCompleted += info => _lastMcpToolComplete = info;
+            _mcpToolServer.OnToolCallStarted += info =>
+            {
+                _lastMcpToolStart = info;
+                try { _mcpStartSignal.Release(); } catch (SemaphoreFullException) { }
+            };
+            _mcpToolServer.OnToolCallCompleted += info =>
+            {
+                _lastMcpToolComplete = info;
+                try { _mcpCompleteSignal.Release(); } catch (SemaphoreFullException) { }
+            };
         }
     }
 
@@ -221,6 +231,8 @@ public sealed class CursorSession : IAsyncDisposable
             await _mcpToolServer.DisposeAsync().ConfigureAwait(false);
 
         _sendLock.Dispose();
+        _mcpStartSignal.Dispose();
+        _mcpCompleteSignal.Dispose();
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -324,14 +336,33 @@ public sealed class CursorSession : IAsyncDisposable
                 var toolName = title;
                 var mcpServerName = (string?)null;
                 var mcpToolName = (string?)null;
-                object? arguments = null;
 
+                if (mcpInfo is null && IsMcpGenericTitle(title) && _mcpToolServer is not null)
+                {
+                    // The MCP HTTP request may arrive slightly after the ACP notification.
+                    // Wait briefly for the in-process MCP server to receive the call.
+                    _mcpStartSignal.Wait(TimeSpan.FromMilliseconds(500));
+                    mcpInfo = Interlocked.Exchange(ref _lastMcpToolStart, null);
+                }
+
+                object? arguments;
                 if (mcpInfo is not null && IsMcpGenericTitle(title))
                 {
                     toolName = mcpInfo.ToolName;
                     mcpServerName = "cursor-sdk-tools";
                     mcpToolName = mcpInfo.ToolName;
                     arguments = mcpInfo.Arguments;
+                }
+                else if (IsMcpGenericTitle(title))
+                {
+                    // External MCP server — extract tool name from title as fallback
+                    toolName = ExtractMcpToolNameFromTitle(title) ?? title;
+                    arguments = ExtractToolArguments(update);
+                }
+                else
+                {
+                    // Built-in tool (Read, Grep, Edit, etc.) — capture raw update as arguments
+                    arguments = ExtractToolArguments(update);
                 }
 
                 AppendAndDispatch(new ToolExecutionStartEvent
@@ -365,6 +396,12 @@ public sealed class CursorSession : IAsyncDisposable
                     // Try ACP content blocks first, then fall back to MCP server info
                     var contentText = ExtractToolCallContent(update);
                     var mcpInfo = Interlocked.Exchange(ref _lastMcpToolComplete, null);
+
+                    if (mcpInfo is null && IsMcpGenericTitle(title) && _mcpToolServer is not null)
+                    {
+                        _mcpCompleteSignal.Wait(TimeSpan.FromMilliseconds(500));
+                        mcpInfo = Interlocked.Exchange(ref _lastMcpToolComplete, null);
+                    }
 
                     ToolExecutionCompleteResult? result = null;
                     ToolExecutionCompleteError? error = null;
@@ -407,6 +444,10 @@ public sealed class CursorSession : IAsyncDisposable
                             Message = contentText ?? "Tool execution failed",
                         };
                     }
+
+                    // For MCP titles without server info, extract a cleaner name
+                    if (IsMcpGenericTitle(resolvedName))
+                        resolvedName = ExtractMcpToolNameFromTitle(resolvedName) ?? resolvedName;
 
                     AppendAndDispatch(new ToolExecutionCompleteEvent
                     {
@@ -518,6 +559,43 @@ public sealed class CursorSession : IAsyncDisposable
     private static bool IsMcpGenericTitle(string? title)
         => title is not null &&
            title.StartsWith("MCP:", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Extracts a cleaner tool name from an MCP title like "MCP: server-name" or "MCP: toolName".
+    /// Returns null if the title cannot be parsed.
+    /// </summary>
+    private static string? ExtractMcpToolNameFromTitle(string? title)
+    {
+        if (title is null || !title.StartsWith("MCP:", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var rest = title.Substring(4).Trim();
+        return string.IsNullOrEmpty(rest) ? null : rest;
+    }
+
+    /// <summary>
+    /// Extracts tool-specific arguments from an ACP update element.
+    /// Returns a <see cref="JsonElement"/> containing all properties except the known metadata
+    /// fields (<c>sessionUpdate</c>, <c>toolCallId</c>, <c>title</c>, <c>kind</c>, <c>status</c>).
+    /// Returns null if no extra properties are found.
+    /// </summary>
+    private static JsonElement? ExtractToolArguments(JsonElement update)
+    {
+        if (update.ValueKind != JsonValueKind.Object) return null;
+
+        var extras = new Dictionary<string, JsonElement>();
+        foreach (var prop in update.EnumerateObject())
+        {
+            // Skip known metadata fields — keep only tool-specific data
+            if (prop.Name is "sessionUpdate" or "toolCallId" or "title" or "kind" or "status")
+                continue;
+            extras[prop.Name] = prop.Value.Clone();
+        }
+
+        if (extras.Count == 0) return null;
+
+        // Serialize to a new JsonElement so it's self-contained
+        return JsonSerializer.SerializeToElement(extras);
+    }
 
     private static string? GetString(JsonElement el, string propertyName)
         => el.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String

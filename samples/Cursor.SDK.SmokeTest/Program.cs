@@ -103,9 +103,46 @@ static async Task RunAsync(ILogger log, bool skipSend, string? model)
 
     log.LogInformation("--- ListSessionsAsync ---");
     var listed = await client.ListSessionsAsync();
-    log.LogInformation("Tracked session(s): {Count}", listed.Count);
+    log.LogInformation("Persisted session(s): {Count}", listed.Count);
     foreach (var meta in listed)
-        log.LogInformation("  id={Id} model={Model}", meta.SessionId, meta.Model ?? "(default)");
+        log.LogInformation("  id={Id} name={Name} created={Created}", meta.SessionId, meta.Name ?? "(unnamed)", meta.CreatedAt);
+
+    // Test resuming a persisted session and fetching its messages
+    if (listed.Count > 0)
+    {
+        var target = listed.First();
+        log.LogInformation("--- ResumeSessionAsync ({Id}) ---", target.SessionId);
+        try
+        {
+            await using var resumed = await client.ResumeSessionAsync(target.SessionId, new ResumeSessionConfig
+            {
+                OnPermissionRequest = PermissionHandler.ApproveAll,
+            });
+            log.LogInformation("Resumed session {Id}", resumed.SessionId);
+
+            log.LogInformation("--- GetMessagesAsync ---");
+            var messages = await resumed.GetMessagesAsync();
+            log.LogInformation("Messages in session: {Count}", messages.Count);
+            foreach (var msg in messages.Take(10))
+            {
+                var preview = msg switch
+                {
+                    UserMessageEvent u => u.Data.Content.Length > 80
+                        ? u.Data.Content[..80] + "..."
+                        : u.Data.Content,
+                    AssistantMessageEvent a => a.Data.Content.Length > 80
+                        ? a.Data.Content[..80] + "..."
+                        : a.Data.Content,
+                    _ => "(no content)",
+                };
+                log.LogInformation("  [{Type}] {Preview}", msg.Type, preview);
+            }
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning(ex, "Resume/GetMessages test failed (may not be supported by CLI)");
+        }
+    }
 
     if (skipSend)
     {

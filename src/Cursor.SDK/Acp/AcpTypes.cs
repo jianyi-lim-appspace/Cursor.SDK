@@ -306,8 +306,18 @@ internal sealed class SessionModel
     [JsonPropertyName("modelId")]
     public string ModelId { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Display name from the agent. JSON may send <c>null</c>; System.Text.Json assigns
+    /// <see langword="null"/> to the setter, so we normalize on read to non-null.
+    /// </summary>
     [JsonPropertyName("name")]
-    public string Name { get; set; } = string.Empty;
+    public string Name
+    {
+        get => _name ?? string.Empty;
+        set => _name = value;
+    }
+
+    private string? _name;
 }
 
 internal sealed class ConfigOption
@@ -331,52 +341,6 @@ internal sealed class ConfigOption
     public string CurrentValue { get; set; } = string.Empty;
 }
 
-// ── session/list ─────────────────────────────────────────────────────────────
-
-internal sealed class SessionListParams
-{
-    [JsonPropertyName("filter")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public SessionListFilterDto? Filter { get; set; }
-}
-
-internal sealed class SessionListFilterDto
-{
-    [JsonPropertyName("cwd")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? Cwd { get; set; }
-}
-
-internal sealed class SessionListResult
-{
-    [JsonPropertyName("sessions")]
-    public List<SessionMetadataDto> Sessions { get; set; } = [];
-}
-
-internal sealed class SessionMetadataDto
-{
-    [JsonPropertyName("sessionId")]
-    public string SessionId { get; set; } = string.Empty;
-
-    [JsonPropertyName("startTime")]
-    public DateTime? StartTime { get; set; }
-
-    [JsonPropertyName("modifiedTime")]
-    public DateTime? ModifiedTime { get; set; }
-
-    [JsonPropertyName("summary")]
-    public string? Summary { get; set; }
-
-    [JsonPropertyName("context")]
-    public SessionContextDto? Context { get; set; }
-}
-
-internal sealed class SessionContextDto
-{
-    [JsonPropertyName("cwd")]
-    public string? Cwd { get; set; }
-}
-
 // ── session/load ─────────────────────────────────────────────────────────────
 
 internal sealed class SessionLoadParams
@@ -389,6 +353,20 @@ internal sealed class SessionLoadParams
 
     [JsonPropertyName("mcpServers")]
     public List<AcpMcpServerConfig> McpServers { get; set; } = [];
+}
+
+// ── session/getMessages ──────────────────────────────────────────────────────
+
+internal sealed class SessionGetMessagesParams
+{
+    [JsonPropertyName("sessionId")]
+    public required string SessionId { get; set; }
+}
+
+internal sealed class SessionGetMessagesResult
+{
+    [JsonPropertyName("events")]
+    public List<JsonElement> Events { get; set; } = [];
 }
 
 // ── session/prompt ───────────────────────────────────────────────────────────

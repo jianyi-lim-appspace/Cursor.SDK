@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using Cursor.SDK.Acp;
 using Cursor.SDK.Protocol;
 using Cursor.SDK.Tools;
@@ -47,9 +49,6 @@ public sealed class CursorClient : IAsyncDisposable
 
     // ACP connection — single long-lived agent process
     private AcpConnection? _acpConnection;
-
-    // Cached models from the most recent session creation
-    private List<ModelInfo>? _cachedModels;
 
     public CursorClient(CursorClientOptions? options = null)
     {
@@ -130,9 +129,12 @@ public sealed class CursorClient : IAsyncDisposable
     }
 
     /// <summary>
-    /// Returns the list of available models.
-    /// Uses cached models from the last session creation, or falls back to <c>agent --list-models</c>.
+    /// Returns the list of available models by running <c>agent --list-models</c> (same output as the CLI).
     /// </summary>
+    /// <remarks>
+    /// The list is not taken from the ACP <c>session/new</c> response, so it matches what you get from
+    /// running <c>agent --list-models</c> in a shell (including parsed display names).
+    /// </remarks>
     public async Task<List<ModelInfo>> ListModelsAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
@@ -142,9 +144,6 @@ public sealed class CursorClient : IAsyncDisposable
             var customModels = await _options.OnListModels(cancellationToken).ConfigureAwait(false);
             return customModels.ToList();
         }
-
-        if (_cachedModels is { Count: > 0 })
-            return _cachedModels;
 
         return await ProcessManager.ListModelsAsync(_options, cancellationToken).ConfigureAwait(false);
     }
@@ -198,9 +197,6 @@ public sealed class CursorClient : IAsyncDisposable
                 .ConfigureAwait(false);
 
             sessionId = sessionResult.SessionId;
-
-            // Cache models from session result
-            _cachedModels = _acpConnection.GetModelsFromInit(sessionResult);
 
             // Set model if specified
             if (!string.IsNullOrEmpty(config.Model))
@@ -288,31 +284,105 @@ public sealed class CursorClient : IAsyncDisposable
         return session;
     }
 
-    /// <summary>Lists all persisted sessions from the CLI agent. Optionally filtered by working directory.</summary>
-    public async Task<List<SessionMetadata>> ListSessionsAsync(
+    /// <summary>
+    /// Lists all persisted sessions for the workspace by reading from
+    /// <c>~/.cursor/chats/{workspaceHash}/</c> on disk.
+    /// The workspace hash is the MD5 of the working directory path.
+    /// </summary>
+    public Task<List<SessionMetadata>> ListSessionsAsync(
         SessionListFilter? filter = null,
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
 
-        if (_options.AutoStart && !_started)
-            await StartAsync(cancellationToken).ConfigureAwait(false);
+        var cwd = filter?.Cwd ?? _options.Cwd ?? Directory.GetCurrentDirectory();
+        var workspaceHash = ComputeMd5Hex(cwd);
+        var chatsRoot = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".cursor", "chats", workspaceHash);
 
-        var acpFilter = filter?.Cwd is not null
-            ? new Acp.SessionListFilterDto { Cwd = filter.Cwd }
-            : null;
+        var result = new List<SessionMetadata>();
 
-        var result = await _acpConnection.ListSessionsAsync(acpFilter, cancellationToken).ConfigureAwait(false);
+        if (!Directory.Exists(chatsRoot))
+            return Task.FromResult(result);
 
-        return result.Sessions
-            .Select(s => new SessionMetadata
+        foreach (var sessionDir in Directory.EnumerateDirectories(chatsRoot))
+        {
+            var sessionId = Path.GetFileName(sessionDir);
+            var dbPath = Path.Combine(sessionDir, "store.db");
+            if (!File.Exists(dbPath))
+                continue;
+
+            var metadata = ReadSessionMetadataFromDb(sessionId, dbPath);
+            if (metadata is not null)
             {
-                SessionId = s.SessionId,
-                CreatedAt = s.StartTime.HasValue ? new DateTimeOffset(s.StartTime.Value, TimeSpan.Zero) : null,
-                UpdatedAt = s.ModifiedTime.HasValue ? new DateTimeOffset(s.ModifiedTime.Value, TimeSpan.Zero) : null,
-                Cwd = s.Context?.Cwd,
-            })
-            .ToList();
+                metadata.Cwd = cwd;
+                result.Add(metadata);
+            }
+        }
+
+        return Task.FromResult(result);
+    }
+
+    private static string ComputeMd5Hex(string input)
+    {
+        var hash = MD5.HashData(Encoding.UTF8.GetBytes(input));
+        return Convert.ToHexStringLower(hash);
+    }
+
+    /// <summary>
+    /// Reads session metadata from the SQLite <c>store.db</c>.
+    /// The <c>meta</c> table stores a single row whose value column is a hex-encoded JSON blob.
+    /// </summary>
+    private SessionMetadata? ReadSessionMetadataFromDb(string sessionId, string dbPath)
+    {
+        try
+        {
+            // Shell out to sqlite3 to avoid a native dependency
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "sqlite3",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add(dbPath);
+            psi.ArgumentList.Add("SELECT value FROM meta LIMIT 1;");
+
+            using var proc = System.Diagnostics.Process.Start(psi);
+            if (proc is null) return null;
+
+            var hexOutput = proc.StandardOutput.ReadToEnd().Trim();
+            proc.WaitForExit(5000);
+
+            if (string.IsNullOrEmpty(hexOutput))
+                return null;
+
+            // The meta value is stored as hex-encoded JSON text
+            var jsonBytes = Convert.FromHexString(hexOutput);
+            var json = System.Text.Json.JsonDocument.Parse(jsonBytes);
+            var root = json.RootElement;
+
+            DateTimeOffset? createdAt = null;
+            if (root.TryGetProperty("createdAt", out var createdAtProp) && createdAtProp.TryGetInt64(out var ts))
+                createdAt = DateTimeOffset.FromUnixTimeMilliseconds(ts);
+
+            string? name = null;
+            if (root.TryGetProperty("name", out var nameProp))
+                name = nameProp.GetString();
+
+            return new SessionMetadata
+            {
+                SessionId = sessionId,
+                CreatedAt = createdAt,
+                Name = name,
+            };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to read session metadata from {DbPath}", dbPath);
+            return null;
+        }
     }
 
     /// <summary>Returns metadata for a single session, or <c>null</c> if no session with that ID exists.</summary>
@@ -337,19 +407,47 @@ public sealed class CursorClient : IAsyncDisposable
         return Task.FromResult(metadata);
     }
 
-    /// <summary>Deletes a persisted session and removes it from memory.</summary>
+    /// <summary>
+    /// Deletes a persisted session — removes it from memory and deletes
+    /// the on-disk data at <c>~/.cursor/chats/{workspaceHash}/{sessionId}/</c>.
+    /// This is irreversible; the session cannot be resumed after deletion.
+    /// </summary>
     public async Task DeleteSessionAsync(string sessionId, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
         ArgumentException.ThrowIfNullOrEmpty(sessionId);
 
+        // Dispose in-memory session if tracked
         if (_sessions.TryRemove(sessionId, out var session))
         {
             try { await session.DisposeAsync().ConfigureAwait(false); }
             catch (Exception ex) { _logger.LogDebug(ex, "Error disposing session {Id}", sessionId); }
         }
 
-        _logger.LogInformation("Deleted session {SessionId}", sessionId);
+        // Delete on-disk session data
+        var cwd = _options.Cwd ?? Directory.GetCurrentDirectory();
+        var workspaceHash = ComputeMd5Hex(cwd);
+        var sessionDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".cursor", "chats", workspaceHash, sessionId);
+
+        if (Directory.Exists(sessionDir))
+        {
+            try
+            {
+                Directory.Delete(sessionDir, recursive: true);
+                _logger.LogInformation("Deleted session {SessionId} from disk", sessionId);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to delete session directory {Path}", sessionDir);
+                throw;
+            }
+        }
+        else
+        {
+            _logger.LogInformation("Deleted session {SessionId} (no disk data found)", sessionId);
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────────

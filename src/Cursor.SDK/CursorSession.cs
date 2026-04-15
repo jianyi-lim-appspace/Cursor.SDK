@@ -1,4 +1,7 @@
 using System.Collections.Immutable;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Cursor.SDK.Acp;
 using Cursor.SDK.Tools;
@@ -190,12 +193,165 @@ public sealed class CursorSession : IAsyncDisposable
         }
     }
 
-    /// <summary>Returns all events recorded for this session (conversation history).</summary>
-    public Task<IReadOnlyList<SessionEvent>> GetMessagesAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Returns the conversation history for this session.
+    /// Attempts to fetch from the CLI agent via ACP, then falls back to reading
+    /// from the on-disk SQLite store, and finally to the in-memory event log.
+    /// </summary>
+    public async Task<IReadOnlyList<SessionEvent>> GetMessagesAsync(CancellationToken cancellationToken = default)
     {
+        // 1. Try ACP
+        if (_acpConnection is not null)
+        {
+            try
+            {
+                var result = await _acpConnection.GetMessagesAsync(SessionId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                return result.Events
+                    .Select(e =>
+                    {
+                        var json = e.GetRawText();
+                        return SessionEvent.FromJson(json);
+                    })
+                    .Where(e => e is not null)
+                    .ToList()!;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "ACP session/getMessages not available, trying disk fallback");
+            }
+        }
+
+        // 2. Try reading from disk
+        var diskMessages = ReadMessagesFromDisk();
+        if (diskMessages.Count > 0)
+            return diskMessages;
+
+        // 3. Fall back to in-memory log
         lock (_eventLogLock)
         {
-            return Task.FromResult<IReadOnlyList<SessionEvent>>(_eventLog.ToList());
+            return _eventLog.ToList();
+        }
+    }
+
+    /// <summary>
+    /// Reads conversation messages from the on-disk SQLite store at
+    /// <c>~/.cursor/chats/{md5(cwd)}/{sessionId}/store.db</c>.
+    /// Extracts JSON blobs that contain chat messages (role + content).
+    /// </summary>
+    private List<SessionEvent> ReadMessagesFromDisk()
+    {
+        var cwd = Cwd ?? _clientOptions.Cwd ?? Directory.GetCurrentDirectory();
+        var workspaceHash = Convert.ToHexStringLower(
+            MD5.HashData(Encoding.UTF8.GetBytes(cwd)));
+        var dbPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".cursor", "chats", workspaceHash, SessionId, "store.db");
+
+        if (!File.Exists(dbPath))
+            return [];
+
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "sqlite3",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add(dbPath);
+            // Extract all blobs as hex; one per line, separated by newlines
+            psi.ArgumentList.Add("SELECT hex(data) FROM blobs;");
+
+            using var proc = Process.Start(psi);
+            if (proc is null) return [];
+
+            var output = proc.StandardOutput.ReadToEnd();
+            proc.WaitForExit(10_000);
+
+            var events = new List<SessionEvent>();
+
+            foreach (var hexLine in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                try
+                {
+                    var bytes = Convert.FromHexString(hexLine.Trim());
+
+                    // Try to parse as JSON with a "role" field (conversation message)
+                    using var doc = JsonDocument.Parse(bytes);
+                    var root = doc.RootElement;
+
+                    if (!root.TryGetProperty("role", out var roleProp))
+                        continue;
+
+                    var role = roleProp.GetString();
+                    if (role is null)
+                        continue;
+
+                    // Extract content — may be a plain string or a JSON array of content blocks
+                    string? content = null;
+                    if (root.TryGetProperty("content", out var contentProp))
+                    {
+                        if (contentProp.ValueKind == JsonValueKind.String)
+                        {
+                            content = contentProp.GetString();
+                        }
+                        else if (contentProp.ValueKind == JsonValueKind.Array)
+                        {
+                            // Extract text from content blocks: [{"type":"text","text":"..."},...]
+                            var textParts = new List<string>();
+                            foreach (var block in contentProp.EnumerateArray())
+                            {
+                                if (block.TryGetProperty("type", out var typeProp) &&
+                                    typeProp.GetString() == "text" &&
+                                    block.TryGetProperty("text", out var textProp))
+                                {
+                                    var text = textProp.GetString();
+                                    if (text is not null)
+                                        textParts.Add(text);
+                                }
+                            }
+                            content = textParts.Count > 0 ? string.Join("\n", textParts) : null;
+                        }
+                    }
+
+                    if (content is null)
+                        continue;
+
+                    // Skip system messages — they're internal prompt instructions
+                    if (role == "system")
+                        continue;
+
+                    SessionEvent evt = role switch
+                    {
+                        "user" => new UserMessageEvent
+                        {
+                            Data = new UserMessageData { Content = content },
+                        },
+                        "assistant" => new AssistantMessageEvent
+                        {
+                            Data = new AssistantMessageData { Content = content },
+                        },
+                        _ => null!,
+                    };
+
+                    if (evt is not null)
+                        events.Add(evt);
+                }
+                catch
+                {
+                    // Not valid JSON or not a message blob — skip
+                }
+            }
+
+            return events;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to read messages from {DbPath}", dbPath);
+            return [];
         }
     }
 

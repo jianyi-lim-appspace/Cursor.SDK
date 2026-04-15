@@ -138,19 +138,6 @@ internal sealed class AcpConnection : IAsyncDisposable
             cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Lists persisted sessions from the CLI agent.</summary>
-    public async Task<SessionListResult> ListSessionsAsync(
-        SessionListFilterDto? filter = null,
-        CancellationToken cancellationToken = default)
-    {
-        EnsureConnected();
-
-        return await _transport!.SendRequestAsync<SessionListResult>(
-            "session/list",
-            new SessionListParams { Filter = filter },
-            cancellationToken).ConfigureAwait(false);
-    }
-
     /// <summary>Resumes an existing ACP session.</summary>
     public async Task<SessionNewResult> LoadSessionAsync(
         string sessionId,
@@ -168,6 +155,19 @@ internal sealed class AcpConnection : IAsyncDisposable
                 Cwd = cwd,
                 McpServers = mcpServers ?? [],
             },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Gets conversation history for a session.</summary>
+    public async Task<SessionGetMessagesResult> GetMessagesAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureConnected();
+
+        return await _transport!.SendRequestAsync<SessionGetMessagesResult>(
+            "session/getMessages",
+            new SessionGetMessagesParams { SessionId = sessionId },
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -224,11 +224,7 @@ internal sealed class AcpConnection : IAsyncDisposable
         if (sessionResult.Models?.AvailableModels is null) return [];
 
         return sessionResult.Models.AvailableModels
-            .Select(m => new ModelInfo
-            {
-                Id = m.ModelId,
-                Name = m.Name,
-            })
+            .Select(m => ModelInfo.FromParts(m.ModelId, m.Name))
             .ToList();
     }
 

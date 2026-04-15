@@ -29,6 +29,17 @@ public sealed class ModelInfo
     public string Id { get; set; } = string.Empty;
     public string Name { get; set; } = string.Empty;
     public ModelBilling? Billing { get; set; }
+
+    /// <summary>
+    /// Builds a <see cref="ModelInfo"/> with a display name: uses <paramref name="name"/> when non-empty,
+    /// otherwise <paramref name="id"/> (ACP/CLI sometimes omit or blank the name field).
+    /// </summary>
+    internal static ModelInfo FromParts(string id, string? name) =>
+        new()
+        {
+            Id = id,
+            Name = string.IsNullOrWhiteSpace(name) ? id : name.Trim(),
+        };
 }
 
 public sealed class ModelBilling
@@ -45,6 +56,7 @@ public sealed class SessionMetadata
     public DateTimeOffset? UpdatedAt { get; set; }
     public string? Model { get; set; }
     public string? Cwd { get; set; }
+    public string? Name { get; set; }
 }
 
 public sealed class SessionListFilter

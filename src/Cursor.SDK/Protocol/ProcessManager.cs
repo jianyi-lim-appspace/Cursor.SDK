@@ -240,12 +240,23 @@ internal sealed class ProcessManager : IAsyncDisposable
                 clean.StartsWith("Loading", StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            // Format: "<id> - <name>  (optional tag)"
+            // Format: "<id> - <name>  (optional tag)". Trimming the line first turns
+            // "id - " into "id -", so " - " is no longer found — handle terminal " -".
+            string id;
+            string namePart;
             var dashIdx = clean.IndexOf(" - ", StringComparison.Ordinal);
-            if (dashIdx < 0) continue;
-
-            var id = clean[..dashIdx].Trim();
-            var namePart = clean[(dashIdx + 3)..].Trim();
+            if (dashIdx >= 0)
+            {
+                id = clean[..dashIdx].Trim();
+                namePart = clean[(dashIdx + 3)..].Trim();
+            }
+            else if (clean.EndsWith(" -", StringComparison.Ordinal))
+            {
+                id = clean[..^2].Trim();
+                namePart = string.Empty;
+            }
+            else
+                continue;
 
             // Strip trailing tags like "(default)" or "(current)"
             var parenIdx = namePart.LastIndexOf('(');
@@ -253,7 +264,7 @@ internal sealed class ProcessManager : IAsyncDisposable
                 namePart = namePart[..parenIdx].Trim();
 
             if (id.Length > 0)
-                models.Add(new ModelInfo { Id = id, Name = namePart });
+                models.Add(ModelInfo.FromParts(id, namePart));
         }
 
         return models;

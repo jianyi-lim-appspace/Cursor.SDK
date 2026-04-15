@@ -181,15 +181,12 @@ public class CursorClientTests
 
         await using var session = await client.CreateSessionAsync(config);
 
-        // Sessions list should have 1 item
-        var before = await client.ListSessionsAsync();
-        Assert.Single(before);
+        // Tracked in-memory session (ListSessionsAsync scans ~/.cursor/chats on disk, not _sessions).
+        Assert.NotNull(await client.GetSessionMetadataAsync("to-delete"));
 
-        // Delete it
         await client.DeleteSessionAsync("to-delete");
 
-        var after = await client.ListSessionsAsync();
-        Assert.Empty(after);
+        Assert.Null(await client.GetSessionMetadataAsync("to-delete"));
     }
 
     [Fact]

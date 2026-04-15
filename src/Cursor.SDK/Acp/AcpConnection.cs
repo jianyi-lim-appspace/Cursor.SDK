@@ -138,6 +138,19 @@ internal sealed class AcpConnection : IAsyncDisposable
             cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Lists persisted sessions from the CLI agent.</summary>
+    public async Task<SessionListResult> ListSessionsAsync(
+        SessionListFilterDto? filter = null,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureConnected();
+
+        return await _transport!.SendRequestAsync<SessionListResult>(
+            "session/list",
+            new SessionListParams { Filter = filter },
+            cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>Resumes an existing ACP session.</summary>
     public async Task<SessionNewResult> LoadSessionAsync(
         string sessionId,

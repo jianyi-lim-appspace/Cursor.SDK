@@ -331,6 +331,52 @@ internal sealed class ConfigOption
     public string CurrentValue { get; set; } = string.Empty;
 }
 
+// ── session/list ─────────────────────────────────────────────────────────────
+
+internal sealed class SessionListParams
+{
+    [JsonPropertyName("filter")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SessionListFilterDto? Filter { get; set; }
+}
+
+internal sealed class SessionListFilterDto
+{
+    [JsonPropertyName("cwd")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Cwd { get; set; }
+}
+
+internal sealed class SessionListResult
+{
+    [JsonPropertyName("sessions")]
+    public List<SessionMetadataDto> Sessions { get; set; } = [];
+}
+
+internal sealed class SessionMetadataDto
+{
+    [JsonPropertyName("sessionId")]
+    public string SessionId { get; set; } = string.Empty;
+
+    [JsonPropertyName("startTime")]
+    public DateTime? StartTime { get; set; }
+
+    [JsonPropertyName("modifiedTime")]
+    public DateTime? ModifiedTime { get; set; }
+
+    [JsonPropertyName("summary")]
+    public string? Summary { get; set; }
+
+    [JsonPropertyName("context")]
+    public SessionContextDto? Context { get; set; }
+}
+
+internal sealed class SessionContextDto
+{
+    [JsonPropertyName("cwd")]
+    public string? Cwd { get; set; }
+}
+
 // ── session/load ─────────────────────────────────────────────────────────────
 
 internal sealed class SessionLoadParams

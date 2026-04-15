@@ -288,30 +288,31 @@ public sealed class CursorClient : IAsyncDisposable
         return session;
     }
 
-    /// <summary>Lists all persisted sessions. Optionally filtered by working directory.</summary>
-    public Task<List<SessionMetadata>> ListSessionsAsync(
+    /// <summary>Lists all persisted sessions from the CLI agent. Optionally filtered by working directory.</summary>
+    public async Task<List<SessionMetadata>> ListSessionsAsync(
         SessionListFilter? filter = null,
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
 
-        var sessions = _sessions.Values.AsEnumerable();
+        if (_options.AutoStart && !_started)
+            await StartAsync(cancellationToken).ConfigureAwait(false);
 
-        if (!string.IsNullOrEmpty(filter?.Cwd))
-            sessions = sessions.Where(s => string.Equals(s.Cwd, filter.Cwd, StringComparison.OrdinalIgnoreCase));
+        var acpFilter = filter?.Cwd is not null
+            ? new Acp.SessionListFilterDto { Cwd = filter.Cwd }
+            : null;
 
-        var result = sessions
+        var result = await _acpConnection.ListSessionsAsync(acpFilter, cancellationToken).ConfigureAwait(false);
+
+        return result.Sessions
             .Select(s => new SessionMetadata
             {
                 SessionId = s.SessionId,
-                CreatedAt = s.CreatedAt,
-                UpdatedAt = s.UpdatedAt,
-                Model = s.Model,
-                Cwd = s.Cwd,
+                CreatedAt = s.StartTime.HasValue ? new DateTimeOffset(s.StartTime.Value, TimeSpan.Zero) : null,
+                UpdatedAt = s.ModifiedTime.HasValue ? new DateTimeOffset(s.ModifiedTime.Value, TimeSpan.Zero) : null,
+                Cwd = s.Context?.Cwd,
             })
             .ToList();
-
-        return Task.FromResult(result);
     }
 
     /// <summary>Returns metadata for a single session, or <c>null</c> if no session with that ID exists.</summary>

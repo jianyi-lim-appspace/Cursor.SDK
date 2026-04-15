@@ -114,11 +114,10 @@ public sealed class CursorClient : IAsyncDisposable
         }
     }
 
-    /// <summary>Returns the list of available models.</summary>
+    /// <summary>Returns the list of available models by invoking <c>agent --list-models</c>.</summary>
     public async Task<List<ModelInfo>> ListModelsAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        EnsureStarted();
 
         if (_options.OnListModels is not null)
         {
@@ -126,15 +125,7 @@ public sealed class CursorClient : IAsyncDisposable
             return customModels.ToList();
         }
 
-        // Return a static list of known Cursor/Claude models
-        return
-        [
-            new ModelInfo { Id = "claude-opus-4-5",   Name = "Claude Opus 4.5",   Billing = new ModelBilling { Multiplier = 15 } },
-            new ModelInfo { Id = "claude-sonnet-4-5", Name = "Claude Sonnet 4.5", Billing = new ModelBilling { Multiplier = 3 } },
-            new ModelInfo { Id = "claude-haiku-4-5",  Name = "Claude Haiku 4.5",  Billing = new ModelBilling { Multiplier = 1 } },
-            new ModelInfo { Id = "claude-opus-4",     Name = "Claude Opus 4",     Billing = new ModelBilling { Multiplier = 15 } },
-            new ModelInfo { Id = "claude-sonnet-4",   Name = "Claude Sonnet 4",   Billing = new ModelBilling { Multiplier = 3 } },
-        ];
+        return await Protocol.ProcessManager.ListModelsAsync(_options, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Returns quota information for the current user.</summary>

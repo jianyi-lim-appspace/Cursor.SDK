@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 
 namespace Cursor.SDK.Protocol;
@@ -179,5 +180,82 @@ internal sealed class ProcessManager : IAsyncDisposable
         _disposed = true;
         await KillAsync(CancellationToken.None).ConfigureAwait(false);
         _process?.Dispose();
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Model listing
+    // ────────────────────────────────────────────────────────────────────────
+
+    private static readonly Regex AnsiEscapeRegex =
+        new(@"\x1B\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Runs <c>agent --list-models</c> and returns the parsed model list.
+    /// </summary>
+    internal static async Task<List<ModelInfo>> ListModelsAsync(
+        CursorClientOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        var cliPath = ResolveCliPath(options);
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = cliPath,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+        };
+        psi.ArgumentList.Add("--list-models");
+
+        if (options.CursorToken is { Length: > 0 } token)
+            psi.EnvironmentVariables["CURSOR_API_KEY"] = token;
+
+        if (options.Environment is not null)
+            foreach (var kv in options.Environment)
+                psi.EnvironmentVariables[kv.Key] = kv.Value;
+
+        using var process = new Process { StartInfo = psi };
+        process.Start();
+
+        var stdout = await process.StandardOutput.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+        await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+
+        return ParseModels(stdout);
+    }
+
+    internal static List<ModelInfo> ParseModels(string raw)
+    {
+        var models = new List<ModelInfo>();
+
+        foreach (var line in raw.Split('\n'))
+        {
+            // Strip ANSI escape sequences
+            var clean = AnsiEscapeRegex.Replace(line, "").Trim();
+
+            // Skip blank lines, the header, and the tip
+            if (clean.Length == 0 ||
+                clean.StartsWith("Available models", StringComparison.OrdinalIgnoreCase) ||
+                clean.StartsWith("Tip:", StringComparison.OrdinalIgnoreCase) ||
+                clean.StartsWith("Loading", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // Format: "<id> - <name>  (optional tag)"
+            var dashIdx = clean.IndexOf(" - ", StringComparison.Ordinal);
+            if (dashIdx < 0) continue;
+
+            var id = clean[..dashIdx].Trim();
+            var namePart = clean[(dashIdx + 3)..].Trim();
+
+            // Strip trailing tags like "(default)" or "(current)"
+            var parenIdx = namePart.LastIndexOf('(');
+            if (parenIdx > 0)
+                namePart = namePart[..parenIdx].Trim();
+
+            if (id.Length > 0)
+                models.Add(new ModelInfo { Id = id, Name = namePart });
+        }
+
+        return models;
     }
 }

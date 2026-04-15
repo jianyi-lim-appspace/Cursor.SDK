@@ -37,6 +37,17 @@ internal sealed class InProcessMcpServer : IAsyncDisposable
         PropertyNameCaseInsensitive = true,
     };
 
+    /// <summary>
+    /// Raised when a tool starts executing. Provides the real tool name and arguments
+    /// so the session can enrich ACP events that only show "MCP: tool".
+    /// </summary>
+    public event Action<ToolCallInfo>? OnToolCallStarted;
+
+    /// <summary>
+    /// Raised when a tool finishes executing. Provides the result or error.
+    /// </summary>
+    public event Action<ToolCallInfo>? OnToolCallCompleted;
+
     /// <summary>The base URL the server is listening on (e.g. <c>http://127.0.0.1:12345/</c>).</summary>
     public string? BaseUrl { get; private set; }
 
@@ -235,9 +246,15 @@ internal sealed class InProcessMcpServer : IAsyncDisposable
             };
         }
 
+        // Notify: tool execution starting (with real name)
+        OnToolCallStarted?.Invoke(new ToolCallInfo
+        {
+            ToolName = toolName,
+            Arguments = arguments,
+        });
+
         try
         {
-            // Build AIFunctionArguments from the JSON args
             var args = new AIFunctionArguments();
             if (arguments is { } argsEl && argsEl.ValueKind == JsonValueKind.Object)
             {
@@ -245,7 +262,6 @@ internal sealed class InProcessMcpServer : IAsyncDisposable
                     args[prop.Name] = prop.Value;
             }
 
-            // Execute the AIFunction directly — no IPC, no bridge process
             var result = await tool.InvokeAsync(args).ConfigureAwait(false);
 
             var resultText = result switch
@@ -255,6 +271,15 @@ internal sealed class InProcessMcpServer : IAsyncDisposable
                 JsonElement je => je.GetRawText(),
                 _ => JsonSerializer.Serialize(result),
             };
+
+            // Notify: tool execution completed
+            OnToolCallCompleted?.Invoke(new ToolCallInfo
+            {
+                ToolName = toolName,
+                Arguments = arguments,
+                Success = true,
+                ResultText = resultText,
+            });
 
             var successContent = new
             {
@@ -270,6 +295,16 @@ internal sealed class InProcessMcpServer : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Tool {ToolName} execution failed", toolName);
+
+            // Notify: tool execution failed
+            OnToolCallCompleted?.Invoke(new ToolCallInfo
+            {
+                ToolName = toolName,
+                Arguments = arguments,
+                Success = false,
+                ErrorMessage = ex.Message,
+            });
+
             var errorContent = new
             {
                 content = new[] { new { type = "text", text = $"Error: {ex.Message}" } },
@@ -281,6 +316,16 @@ internal sealed class InProcessMcpServer : IAsyncDisposable
                 Result = JsonSerializer.SerializeToElement(errorContent, JsonOptions),
             };
         }
+    }
+
+    /// <summary>Info about an MCP tool call, used to enrich ACP events.</summary>
+    internal sealed class ToolCallInfo
+    {
+        public required string ToolName { get; init; }
+        public JsonElement? Arguments { get; init; }
+        public bool Success { get; init; }
+        public string? ResultText { get; init; }
+        public string? ErrorMessage { get; init; }
     }
 
     // ────────────────────────────────────────────────────────────────────────

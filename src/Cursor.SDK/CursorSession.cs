@@ -36,6 +36,10 @@ public sealed class CursorSession : IAsyncDisposable
     // In-process MCP server for custom AIFunction execution
     private readonly InProcessMcpServer? _mcpToolServer;
 
+    // Tracks the last MCP tool call to enrich ACP events that only show "MCP: tool"
+    private InProcessMcpServer.ToolCallInfo? _lastMcpToolStart;
+    private InProcessMcpServer.ToolCallInfo? _lastMcpToolComplete;
+
     private volatile PermissionRequestHandler? _permissionHandler;
 
     private ImmutableArray<Action<object>> _eventHandlers = [];
@@ -89,6 +93,13 @@ public sealed class CursorSession : IAsyncDisposable
         {
             transport.OnNotification += HandleAcpNotification;
             transport.OnRequest += HandleAcpRequest;
+        }
+
+        // Subscribe to MCP tool events to enrich ACP "MCP: tool" events
+        if (_mcpToolServer is not null)
+        {
+            _mcpToolServer.OnToolCallStarted += info => _lastMcpToolStart = info;
+            _mcpToolServer.OnToolCallCompleted += info => _lastMcpToolComplete = info;
         }
     }
 
@@ -308,6 +319,21 @@ public sealed class CursorSession : IAsyncDisposable
                 var title = GetString(update, "title") ?? "";
                 var toolKind = GetString(update, "kind");
 
+                // Enrich generic "MCP: tool" with real tool name from our MCP server
+                var mcpInfo = Interlocked.Exchange(ref _lastMcpToolStart, null);
+                var toolName = title;
+                var mcpServerName = (string?)null;
+                var mcpToolName = (string?)null;
+                object? arguments = null;
+
+                if (mcpInfo is not null && IsMcpGenericTitle(title))
+                {
+                    toolName = mcpInfo.ToolName;
+                    mcpServerName = "cursor-sdk-tools";
+                    mcpToolName = mcpInfo.ToolName;
+                    arguments = mcpInfo.Arguments;
+                }
+
                 AppendAndDispatch(new ToolExecutionStartEvent
                 {
                     Id = Guid.NewGuid(),
@@ -315,8 +341,11 @@ public sealed class CursorSession : IAsyncDisposable
                     Data = new ToolExecutionStartData
                     {
                         ToolCallId = toolCallId,
-                        ToolName = title,
+                        ToolName = toolName,
                         Kind = toolKind,
+                        McpServerName = mcpServerName,
+                        McpToolName = mcpToolName,
+                        Arguments = arguments,
                     },
                 });
                 break;
@@ -333,26 +362,50 @@ public sealed class CursorSession : IAsyncDisposable
                 {
                     var succeeded = status == "completed";
 
-                    // Extract result content from ACP content blocks
-                    ToolExecutionResult? result = null;
-                    ToolExecutionError? error = null;
+                    // Try ACP content blocks first, then fall back to MCP server info
+                    var contentText = ExtractToolCallContent(update);
+                    var mcpInfo = Interlocked.Exchange(ref _lastMcpToolComplete, null);
 
-                    if (succeeded)
+                    ToolExecutionCompleteResult? result = null;
+                    ToolExecutionCompleteError? error = null;
+                    var resolvedName = title;
+
+                    if (mcpInfo is not null)
                     {
-                        var contentText = ExtractToolCallContent(update);
-                        if (contentText is not null)
+                        if (IsMcpGenericTitle(title))
+                            resolvedName = mcpInfo.ToolName;
+
+                        if (mcpInfo.Success)
                         {
-                            result = new ToolExecutionResult
+                            var text = mcpInfo.ResultText ?? contentText ?? "";
+                            result = new ToolExecutionCompleteResult
                             {
-                                Content = contentText,
-                                DetailedContent = contentText,
+                                Content = text,
+                                DetailedContent = text,
+                            };
+                        }
+                        else
+                        {
+                            error = new ToolExecutionCompleteError
+                            {
+                                Message = mcpInfo.ErrorMessage ?? "Tool execution failed",
                             };
                         }
                     }
-                    else
+                    else if (succeeded && contentText is not null)
                     {
-                        var errorText = ExtractToolCallContent(update) ?? "Tool execution failed";
-                        error = new ToolExecutionError { Message = errorText };
+                        result = new ToolExecutionCompleteResult
+                        {
+                            Content = contentText,
+                            DetailedContent = contentText,
+                        };
+                    }
+                    else if (!succeeded)
+                    {
+                        error = new ToolExecutionCompleteError
+                        {
+                            Message = contentText ?? "Tool execution failed",
+                        };
                     }
 
                     AppendAndDispatch(new ToolExecutionCompleteEvent
@@ -362,7 +415,7 @@ public sealed class CursorSession : IAsyncDisposable
                         Data = new ToolExecutionCompleteData
                         {
                             ToolCallId = toolCallId,
-                            ToolName = title,
+                            ToolName = resolvedName,
                             Success = succeeded,
                             Result = result,
                             Error = error,
@@ -460,6 +513,11 @@ public sealed class CursorSession : IAsyncDisposable
     // ────────────────────────────────────────────────────────────────────────
     // Helpers
     // ────────────────────────────────────────────────────────────────────────
+
+    /// <summary>Returns true if the title is a generic MCP placeholder (e.g. "MCP: tool").</summary>
+    private static bool IsMcpGenericTitle(string? title)
+        => title is not null &&
+           title.StartsWith("MCP:", StringComparison.OrdinalIgnoreCase);
 
     private static string? GetString(JsonElement el, string propertyName)
         => el.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String

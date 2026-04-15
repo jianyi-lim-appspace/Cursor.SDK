@@ -94,7 +94,7 @@ internal static class EventTranslator
                 {
                     ToolCallId = callId,
                     ToolName = toolName,
-                    IsError = false
+                    Success = true,
                 }
             },
             _ => null

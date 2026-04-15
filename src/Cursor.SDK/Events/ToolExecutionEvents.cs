@@ -3,6 +3,8 @@ using System.Text.Json.Serialization;
 
 namespace Cursor.SDK;
 
+// ── Tool execution start ─────────────────────────────────────────────────────
+
 public partial class ToolExecutionStartEvent : SessionEvent
 {
     [JsonIgnore] public override string Type => "tool.execution_start";
@@ -19,17 +21,19 @@ public partial class ToolExecutionStartData
 
     [JsonPropertyName("arguments")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public JsonElement? Arguments { get; set; }
+    public object? Arguments { get; set; }
 
-    /// <summary>MCP server name if this tool originates from an MCP server.</summary>
     [JsonPropertyName("mcpServerName")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? McpServerName { get; set; }
 
-    /// <summary>Original tool name on the MCP server (may differ from <see cref="ToolName"/>).</summary>
     [JsonPropertyName("mcpToolName")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? McpToolName { get; set; }
+
+    [JsonPropertyName("parentToolCallId")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParentToolCallId { get; set; }
 
     /// <summary>ACP tool kind: read, edit, delete, move, search, execute, think, fetch, other.</summary>
     [JsonPropertyName("kind")]
@@ -37,34 +41,57 @@ public partial class ToolExecutionStartData
     public string? Kind { get; set; }
 }
 
+// ── Tool execution complete ──────────────────────────────────────────────────
+
 public partial class ToolExecutionCompleteEvent : SessionEvent
 {
     [JsonIgnore] public override string Type => "tool.execution_complete";
     [JsonPropertyName("data")] public required ToolExecutionCompleteData Data { get; set; }
 }
 
+/// <summary>
+/// Matches the Copilot SDK <c>ToolExecutionCompleteData</c> contract exactly.
+/// The UI serializes <c>Data.Result</c> directly via <c>SafeSerialize</c>.
+/// </summary>
 public partial class ToolExecutionCompleteData
 {
     [JsonPropertyName("toolCallId")]
     public required string ToolCallId { get; set; }
 
+    [JsonPropertyName("success")]
+    public required bool Success { get; set; }
+
     [JsonPropertyName("toolName")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ToolName { get; set; }
 
-    /// <summary>Whether the tool execution succeeded. Matches Copilot SDK contract.</summary>
-    [JsonPropertyName("success")]
-    public bool Success { get; set; }
+    [JsonPropertyName("model")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Model { get; set; }
 
-    /// <summary>Success result with content for the UI.</summary>
+    [JsonPropertyName("interactionId")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? InteractionId { get; set; }
+
+    [JsonPropertyName("isUserRequested")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? IsUserRequested { get; set; }
+
     [JsonPropertyName("result")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public ToolExecutionResult? Result { get; set; }
+    public ToolExecutionCompleteResult? Result { get; set; }
 
-    /// <summary>Error details on failure.</summary>
     [JsonPropertyName("error")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public ToolExecutionError? Error { get; set; }
+    public ToolExecutionCompleteError? Error { get; set; }
+
+    [JsonPropertyName("toolTelemetry")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IDictionary<string, object>? ToolTelemetry { get; set; }
+
+    [JsonPropertyName("parentToolCallId")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParentToolCallId { get; set; }
 
     /// <summary>ACP tool kind: read, edit, delete, move, search, execute, think, fetch, other.</summary>
     [JsonPropertyName("kind")]
@@ -73,8 +100,8 @@ public partial class ToolExecutionCompleteData
 
     // ── Backward compatibility ──
 
-    /// <summary>Whether the tool execution failed. Inverse of <see cref="Success"/>.</summary>
-    [JsonPropertyName("isError")]
+    /// <summary>Inverse of <see cref="Success"/>. Kept for backward compatibility.</summary>
+    [JsonIgnore]
     public bool IsError
     {
         get => !Success;
@@ -82,27 +109,48 @@ public partial class ToolExecutionCompleteData
     }
 }
 
-/// <summary>Structured result from a completed tool execution.</summary>
-public sealed class ToolExecutionResult
+/// <summary>
+/// Matches the Copilot SDK <c>ToolExecutionCompleteResult</c> contract.
+/// Serialized directly by <c>SafeSerialize(Data.Result)</c> in the UI layer.
+/// </summary>
+public sealed class ToolExecutionCompleteResult
 {
-    /// <summary>Concise text result (potentially truncated for LLM context).</summary>
+    /// <summary>Concise text result for LLM context (potentially truncated).</summary>
     [JsonPropertyName("content")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? Content { get; set; }
+    public required string Content { get; set; }
 
-    /// <summary>Full detailed content for UI display.</summary>
+    /// <summary>Full detailed content for UI timeline display.</summary>
     [JsonPropertyName("detailedContent")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? DetailedContent { get; set; }
+
+    /// <summary>Structured content blocks (text, images, terminal, etc.).</summary>
+    [JsonPropertyName("contents")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ToolExecutionCompleteContent[]? Contents { get; set; }
 }
 
-/// <summary>Error information from a failed tool execution.</summary>
-public sealed class ToolExecutionError
+/// <summary>Matches the Copilot SDK <c>ToolExecutionCompleteError</c> contract.</summary>
+public sealed class ToolExecutionCompleteError
 {
     [JsonPropertyName("message")]
-    public string Message { get; set; } = string.Empty;
+    public required string Message { get; set; }
 
     [JsonPropertyName("code")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Code { get; set; }
+}
+
+/// <summary>
+/// Polymorphic content block in a tool execution result.
+/// Matches the Copilot SDK <c>ToolExecutionCompleteContent</c> contract.
+/// </summary>
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "type")]
+[JsonDerivedType(typeof(ToolExecutionCompleteContentText), "text")]
+public abstract class ToolExecutionCompleteContent;
+
+public sealed class ToolExecutionCompleteContentText : ToolExecutionCompleteContent
+{
+    [JsonPropertyName("text")]
+    public required string Text { get; set; }
 }

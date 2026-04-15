@@ -1,15 +1,21 @@
+using System.ComponentModel;
 using Cursor.SDK;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 
 // ──────────────────────────────────────────────────────────────────
-// Cursor.SDK — Interactive Console Chat Example
+// Cursor.SDK — Interactive Console Chat Example (with Custom Tools)
 // ──────────────────────────────────────────────────────────────────
 // Run with:
 //   CURSOR_API_KEY=crsr_... dotnet run --project samples/Cursor.SDK.Example
 //
-// The Cursor CLI handles all tool execution internally (bash, file
-// editing, etc.). The SDK surfaces tool_call events so you can observe
-// what the agent is doing, but you cannot inject custom tools.
+// Custom tools are bridged to the Cursor CLI via an embedded MCP
+// server. The SDK handles all the wiring automatically — just pass
+// AIFunction instances in SessionConfig.Tools.
+//
+// Prerequisites:
+//   dotnet tool install -g Cursor.SDK.McpBridge
+//   (or set CURSOR_SDK_BRIDGE_PATH to the McpBridge DLL)
 // ──────────────────────────────────────────────────────────────────
 
 using var loggerFactory = LoggerFactory.Create(b =>
@@ -27,10 +33,29 @@ await using var client = new CursorClient(new CursorClientOptions
 
 await client.StartAsync();
 
+// ── Define custom tools ───────────────────────────────────────────
+// These C# functions are automatically exposed to the AI via MCP.
+// The AI can call them mid-conversation just like built-in tools.
+
+[Description("Get the current weather for a city")]
+static string GetWeather([Description("City name")] string city)
+    => $"The weather in {city} is 72°F and sunny.";
+
+[Description("Get the current UTC time")]
+static string GetCurrentTime()
+    => $"The current UTC time is {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}";
+
+var tools = new List<AIFunction>
+{
+    AIFunctionFactory.Create(GetWeather),
+    AIFunctionFactory.Create(GetCurrentTime),
+};
+
 // ── Create session ────────────────────────────────────────────────
 await using var session = await client.CreateSessionAsync(new SessionConfig
 {
-    Model = "composer-2-fast", // cheap model good for testing
+    Model = "composer-2", // cheap model good for testing
+    Tools = tools,             // custom tools bridged via MCP
     OnPermissionRequest = PermissionHandler.ApproveAll,
 });
 

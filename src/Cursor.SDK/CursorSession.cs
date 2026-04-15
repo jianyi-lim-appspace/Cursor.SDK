@@ -1,8 +1,9 @@
 using System.Collections.Immutable;
 using System.Text.Json;
-using Cursor.SDK.Protocol;
+using Cursor.SDK.Acp;
+using Cursor.SDK.Tools;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Cursor.SDK;
 
@@ -12,9 +13,10 @@ namespace Cursor.SDK;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Each call to <see cref="SendAsync"/> spawns a short-lived Cursor CLI process. Multi-turn conversations
-/// are maintained by passing <c>--resume &lt;sessionId&gt;</c> to the CLI on every invocation —
-/// the CLI creates a fresh session if the ID is unknown, or continues the existing one if known.
+/// Uses the <b>Agent Client Protocol (ACP)</b> for communication. The session shares a
+/// single long-lived <c>agent acp</c> process managed by <see cref="CursorClient"/>.
+/// Streaming updates arrive as <c>session/update</c> notifications and are translated
+/// into the SDK's event model.
 /// </para>
 /// <para>
 /// Disposing this session releases in-memory resources. Conversation data on disk is preserved
@@ -28,17 +30,21 @@ public sealed class CursorSession : IAsyncDisposable
     private readonly SessionConfig _config;
     private readonly ILogger _logger;
 
+    // ACP connection (shared with client, not owned by this session)
+    private readonly AcpConnection? _acpConnection;
+
+    // In-process MCP server for custom AIFunction execution
+    private readonly InProcessMcpServer? _mcpToolServer;
+
     private volatile PermissionRequestHandler? _permissionHandler;
 
-    private ImmutableArray<Action<object>> _eventHandlers = ImmutableArray<Action<object>>.Empty;
+    private ImmutableArray<Action<object>> _eventHandlers = [];
     private readonly object _handlersLock = new();
 
     // Event log for GetMessagesAsync
     private readonly List<SessionEvent> _eventLog = [];
     private readonly object _eventLogLock = new();
 
-    // Current running transport (if any)
-    private StreamJsonTransport? _currentTransport;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private int _isDisposed;
 
@@ -62,17 +68,28 @@ public sealed class CursorSession : IAsyncDisposable
         CursorClientOptions clientOptions,
         SessionConfig config,
         ILogger logger,
+        AcpConnection? acpConnection = null,
+        InProcessMcpServer? mcpToolServer = null,
         bool resuming = false)
     {
         SessionId = sessionId;
         _clientOptions = clientOptions;
         _config = config;
         _logger = logger;
+        _acpConnection = acpConnection;
+        _mcpToolServer = mcpToolServer;
         _permissionHandler = config.OnPermissionRequest;
         CreatedAt = DateTimeOffset.UtcNow;
         UpdatedAt = CreatedAt;
         Model = config.Model;
         Cwd = clientOptions.Cwd;
+
+        // Subscribe to ACP notifications for this session
+        if (_acpConnection?.Transport is { } transport)
+        {
+            transport.OnNotification += HandleAcpNotification;
+            transport.OnRequest += HandleAcpRequest;
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -117,10 +134,6 @@ public sealed class CursorSession : IAsyncDisposable
     /// <summary>
     /// Sends a prompt and waits for the assistant to finish responding.
     /// </summary>
-    /// <param name="options">The message options.</param>
-    /// <param name="timeout">How long to wait. Default: 120 seconds.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>The final <see cref="AssistantMessageEvent"/>, or null if the session idled without a message.</returns>
     public async Task<AssistantMessageEvent?> SendAndWaitAsync(
         MessageOptions options,
         TimeSpan timeout = default,
@@ -165,99 +178,275 @@ public sealed class CursorSession : IAsyncDisposable
         }
     }
 
-    /// <summary>Aborts the currently running generation by killing the CLI process.</summary>
+    /// <summary>Aborts the currently running generation by sending a cancel notification.</summary>
     public async Task AbortAsync(CancellationToken cancellationToken = default)
     {
-        var transport = _currentTransport;
-        if (transport is not null)
+        if (_acpConnection is not null)
         {
-            await transport.DisposeAsync().ConfigureAwait(false);
-            _currentTransport = null;
-
-            DispatchEvent(new AbortEvent
-            {
-                Id = Guid.NewGuid(),
-                Timestamp = DateTimeOffset.UtcNow,
-                Data = new AbortData { Reason = "user-requested" }
-            });
+            await _acpConnection.CancelAsync(SessionId, cancellationToken).ConfigureAwait(false);
         }
+
+        DispatchEvent(new AbortEvent
+        {
+            Id = Guid.NewGuid(),
+            Timestamp = DateTimeOffset.UtcNow,
+            Data = new AbortData { Reason = "user-requested" }
+        });
     }
 
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _isDisposed, 1) != 0) return;
 
-        var transport = _currentTransport;
-        if (transport is not null)
-            await transport.DisposeAsync().ConfigureAwait(false);
+        // Unsubscribe from ACP notifications
+        if (_acpConnection?.Transport is { } transport)
+        {
+            transport.OnNotification -= HandleAcpNotification;
+            transport.OnRequest -= HandleAcpRequest;
+        }
+
+        // Stop the in-process MCP server
+        if (_mcpToolServer is not null)
+            await _mcpToolServer.DisposeAsync().ConfigureAwait(false);
 
         _sendLock.Dispose();
     }
 
     // ────────────────────────────────────────────────────────────────────────
-    // Internal turn execution
+    // ACP turn execution
     // ────────────────────────────────────────────────────────────────────────
 
     private async Task<string> RunTurnAsync(string prompt, CancellationToken cancellationToken)
     {
         var messageId = Guid.NewGuid().ToString("N");
-        var approveAll = _permissionHandler == PermissionHandler.ApproveAll;
 
-        var processManager = new ProcessManager(_logger);
-        var transport = new StreamJsonTransport(processManager, _logger);
-        _currentTransport = transport;
+        // Emit user message event
+        AppendAndDispatch(new UserMessageEvent
+        {
+            Id = Guid.NewGuid(),
+            Timestamp = DateTimeOffset.UtcNow,
+            Data = new UserMessageData { Content = prompt }
+        });
 
         try
         {
-            await processManager.StartAsync(
-                _clientOptions,
-                prompt,
-                _config,
-                SessionId,
-                approveAll,
-                cancellationToken).ConfigureAwait(false);
+            // Send prompt via ACP — this blocks until the agent finishes the turn.
+            // Streaming updates arrive via HandleAcpNotification during this time.
+            var result = await _acpConnection!.PromptAsync(SessionId, prompt, cancellationToken)
+                .ConfigureAwait(false);
 
-            // Emit user message event
-            AppendAndDispatch(new UserMessageEvent
+            // Emit idle event when the turn completes
+            AppendAndDispatch(new SessionIdleEvent
             {
                 Id = Guid.NewGuid(),
                 Timestamp = DateTimeOffset.UtcNow,
-                Data = new UserMessageData { Content = prompt }
+                Data = new SessionIdleData()
             });
-
-            // Process stdout messages
-            await foreach (var rawMessage in transport.ReadMessagesAsync(cancellationToken).ConfigureAwait(false))
+        }
+        catch (AcpException ex)
+        {
+            _logger.LogWarning(ex, "ACP prompt error for session {SessionId}", SessionId);
+            AppendAndDispatch(new SessionErrorEvent
             {
-                var evt = EventTranslator.Translate(rawMessage, SessionId);
-                if (evt is not null)
-                    AppendAndDispatch(evt);
-            }
-
-            // If the process exited with an error, emit an error event
-            if (processManager.ExitCode.HasValue && processManager.ExitCode != 0)
-            {
-                _logger.LogWarning("CLI process exited with code {Code}. Stderr: {Stderr}",
-                    processManager.ExitCode, processManager.StdErr);
-                AppendAndDispatch(new SessionErrorEvent
+                Id = Guid.NewGuid(),
+                Timestamp = DateTimeOffset.UtcNow,
+                Data = new SessionErrorData
                 {
-                    Id = Guid.NewGuid(),
-                    Timestamp = DateTimeOffset.UtcNow,
-                    Data = new SessionErrorData
-                    {
-                        ErrorType = "agent_crash",
-                        Message = $"CLI exited with code {processManager.ExitCode}. {processManager.StdErr}"
-                    }
-                });
-            }
+                    ErrorType = "acp_error",
+                    Message = ex.Message,
+                }
+            });
         }
         finally
         {
-            _currentTransport = null;
-            await transport.DisposeAsync().ConfigureAwait(false);
             UpdatedAt = DateTimeOffset.UtcNow;
         }
 
         return messageId;
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // ACP notification → SessionEvent translation
+    // ────────────────────────────────────────────────────────────────────────
+
+    private void HandleAcpNotification(JsonRpcMessage notification)
+    {
+        if (notification.Method != "session/update") return;
+        if (notification.Params is not { } paramsEl) return;
+
+        // Check session ID matches
+        if (paramsEl.TryGetProperty("sessionId", out var sidProp) &&
+            sidProp.GetString() != SessionId)
+            return;
+
+        if (!paramsEl.TryGetProperty("update", out var update)) return;
+        if (!update.TryGetProperty("sessionUpdate", out var kindProp)) return;
+
+        var kind = kindProp.GetString();
+        var now = DateTimeOffset.UtcNow;
+
+        switch (kind)
+        {
+            case SessionUpdateKind.AgentMessageChunk:
+            {
+                var text = ExtractTextContent(update);
+                if (text is not null)
+                {
+                    AppendAndDispatch(new AssistantMessageDeltaEvent
+                    {
+                        Id = Guid.NewGuid(),
+                        Timestamp = now,
+                        Data = new AssistantMessageDeltaData { DeltaContent = text },
+                    });
+                }
+                break;
+            }
+
+            case SessionUpdateKind.ToolCall:
+            {
+                var toolCallId = update.TryGetProperty("toolCallId", out var tcId)
+                    ? tcId.GetString() ?? "" : "";
+                var title = update.TryGetProperty("title", out var t)
+                    ? t.GetString() ?? "" : "";
+
+                AppendAndDispatch(new ToolExecutionStartEvent
+                {
+                    Id = Guid.NewGuid(),
+                    Timestamp = now,
+                    Data = new ToolExecutionStartData
+                    {
+                        ToolCallId = toolCallId,
+                        ToolName = title,
+                    },
+                });
+                break;
+            }
+
+            case SessionUpdateKind.ToolCallUpdate:
+            {
+                var toolCallId = update.TryGetProperty("toolCallId", out var tcId)
+                    ? tcId.GetString() ?? "" : "";
+                var status = update.TryGetProperty("status", out var s)
+                    ? s.GetString() : null;
+                var title = update.TryGetProperty("title", out var t)
+                    ? t.GetString() : null;
+
+                if (status is "completed" or "failed")
+                {
+                    AppendAndDispatch(new ToolExecutionCompleteEvent
+                    {
+                        Id = Guid.NewGuid(),
+                        Timestamp = now,
+                        Data = new ToolExecutionCompleteData
+                        {
+                            ToolCallId = toolCallId,
+                            ToolName = title,
+                            IsError = status == "failed",
+                        },
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    /// <summary>Handles incoming agent→client requests (permissions, fs, terminal).</summary>
+    private async Task<object?> HandleAcpRequest(JsonRpcMessage request)
+    {
+        return request.Method switch
+        {
+            "session/request_permission" => await HandlePermissionRequest(request).ConfigureAwait(false),
+            _ => new object(), // accept unknown methods gracefully
+        };
+    }
+
+    private async Task<object?> HandlePermissionRequest(JsonRpcMessage request)
+    {
+        var handler = _permissionHandler;
+        if (handler is null || handler == PermissionHandler.ApproveAll)
+        {
+            // Auto-approve: find the "allow_once" or "allow_always" option
+            if (request.Params is { } p && p.TryGetProperty("options", out var optionsEl))
+            {
+                foreach (var opt in optionsEl.EnumerateArray())
+                {
+                    var optionKind = opt.TryGetProperty("kind", out var k) ? k.GetString() : null;
+                    if (optionKind is "allow_once" or "allow_always")
+                    {
+                        var optionId = opt.TryGetProperty("optionId", out var oid)
+                            ? oid.GetString() ?? "" : "";
+                        return new PermissionOutcomeResult
+                        {
+                            Outcome = new PermissionOutcome
+                            {
+                                OutcomeKind = "selected",
+                                OptionId = optionId,
+                            },
+                        };
+                    }
+                }
+            }
+        }
+
+        // Call user's permission handler
+        var permRequest = new PermissionRequest();
+        if (request.Params is { } prms)
+        {
+            if (prms.TryGetProperty("toolCall", out var tc))
+            {
+                permRequest.ToolName = tc.TryGetProperty("title", out var tt) ? tt.GetString() : null;
+                permRequest.ToolCallId = tc.TryGetProperty("toolCallId", out var tid) ? tid.GetString() : null;
+                permRequest.Kind = tc.TryGetProperty("kind", out var kk) ? kk.GetString() : null;
+            }
+        }
+
+        var result = await handler!(permRequest, new PermissionInvocation { SessionId = SessionId })
+            .ConfigureAwait(false);
+
+        // Map SDK permission result to ACP outcome
+        var approved = result.Kind == PermissionRequestResultKind.Approved;
+
+        if (request.Params is { } par && par.TryGetProperty("options", out var opts))
+        {
+            var targetKind = approved ? "allow_once" : "reject_once";
+            foreach (var opt in opts.EnumerateArray())
+            {
+                var optKind = opt.TryGetProperty("kind", out var k) ? k.GetString() : null;
+                if (optKind == targetKind)
+                {
+                    return new PermissionOutcomeResult
+                    {
+                        Outcome = new PermissionOutcome
+                        {
+                            OutcomeKind = "selected",
+                            OptionId = opt.TryGetProperty("optionId", out var oid) ? oid.GetString() ?? "" : "",
+                        },
+                    };
+                }
+            }
+        }
+
+        return new PermissionOutcomeResult
+        {
+            Outcome = new PermissionOutcome { OutcomeKind = "dismissed" },
+        };
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Helpers
+    // ────────────────────────────────────────────────────────────────────────
+
+    private static string? ExtractTextContent(JsonElement update)
+    {
+        if (update.TryGetProperty("content", out var content) &&
+            content.TryGetProperty("type", out var typeProp) &&
+            typeProp.GetString() == "text" &&
+            content.TryGetProperty("text", out var textProp))
+        {
+            return textProp.GetString();
+        }
+
+        return null;
     }
 
     private void AppendAndDispatch(SessionEvent evt)

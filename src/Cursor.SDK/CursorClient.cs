@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using Cursor.SDK.Acp;
 using Cursor.SDK.Protocol;
+using Cursor.SDK.Tools;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -10,9 +12,9 @@ namespace Cursor.SDK;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <see cref="CursorClient"/> acts as a factory that spawns short-lived Cursor AI processes per message turn.
-/// Built-in session persistence (<c>--session-id</c> + <c>--continue</c>) provides multi-turn conversation continuity
-/// without maintaining a persistent connection.
+/// Uses the <b>Agent Client Protocol (ACP)</b> — a JSON-RPC 2.0 standard — to communicate
+/// with the Cursor CLI over a single long-lived process. Custom tools registered via
+/// <see cref="SessionConfig.Tools"/> are automatically bridged through an embedded MCP server.
 /// </para>
 /// </remarks>
 /// <example>
@@ -42,7 +44,12 @@ public sealed class CursorClient : IAsyncDisposable
     private readonly ConcurrentDictionary<string, CursorSession> _sessions = new();
     private bool _started;
     private bool _disposed;
-    private string? _resolvedCliPath;
+
+    // ACP connection — single long-lived agent process
+    private AcpConnection? _acpConnection;
+
+    // Cached models from the most recent session creation
+    private List<ModelInfo>? _cachedModels;
 
     public CursorClient(CursorClientOptions? options = null)
     {
@@ -60,20 +67,32 @@ public sealed class CursorClient : IAsyncDisposable
     // ────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Validates that the CLI is available. Call this before creating sessions,
-    /// or set <see cref="CursorClientOptions.AutoStart"/> to true (default).
+    /// Starts the ACP connection to the Cursor CLI.
+    /// Launches <c>agent acp</c> and performs the initialize + authenticate handshake.
     /// </summary>
-    public Task StartAsync(CancellationToken cancellationToken = default)
+    public async Task StartAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        _resolvedCliPath = ProcessManager.ResolveCliPath(_options);
+        if (_started) return;
 
-        _logger.LogInformation("CursorClient initialized. CLI: {CliPath}", _resolvedCliPath);
+        try
+        {
+            _acpConnection = new AcpConnection(_options, _logger);
+            await _acpConnection.ConnectAsync(cancellationToken).ConfigureAwait(false);
+
+            _logger.LogInformation("CursorClient started via ACP (loadSession={LoadSession})",
+                _acpConnection.AgentCapabilities?.LoadSession ?? false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to start ACP connection — sessions will require a valid CLI");
+            _acpConnection = null;
+        }
+
         _started = true;
-        return Task.CompletedTask;
     }
 
-    /// <summary>Disposes all active sessions gracefully.</summary>
+    /// <summary>Disposes all active sessions and stops the ACP connection.</summary>
     public async Task StopAsync()
     {
         foreach (var session in _sessions.Values)
@@ -82,6 +101,14 @@ public sealed class CursorClient : IAsyncDisposable
             catch (Exception ex) { _logger.LogDebug(ex, "Error disposing session {Id}", session.SessionId); }
         }
         _sessions.Clear();
+
+        if (_acpConnection is not null)
+        {
+            await _acpConnection.DisposeAsync().ConfigureAwait(false);
+            _acpConnection = null;
+        }
+
+        _started = false;
     }
 
     /// <summary>Force-stops all sessions immediately.</summary>
@@ -91,30 +118,21 @@ public sealed class CursorClient : IAsyncDisposable
     // Auth & Models
     // ────────────────────────────────────────────────────────────────────────
 
-    /// <summary>Returns the authentication status of the current CLI user.</summary>
-    public async Task<GetAuthStatusResponse> GetAuthStatusAsync(CancellationToken cancellationToken = default)
+    /// <summary>Returns the authentication status. With ACP, authentication happens during <see cref="StartAsync"/>.</summary>
+    public Task<GetAuthStatusResponse> GetAuthStatusAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        EnsureStarted();
-
-        // The Cursor AI CLI doesn't expose a direct auth-status command.
-        // We probe by attempting to list models — success means authenticated.
-        try
+        return Task.FromResult(new GetAuthStatusResponse
         {
-            var models = await ListModelsAsync(cancellationToken).ConfigureAwait(false);
-            return new GetAuthStatusResponse
-            {
-                IsAuthenticated = models.Count > 0,
-                AuthType = !string.IsNullOrEmpty(_options.CursorToken) ? "api-key" : "interactive"
-            };
-        }
-        catch
-        {
-            return new GetAuthStatusResponse { IsAuthenticated = false };
-        }
+            IsAuthenticated = _acpConnection?.IsConnected ?? false,
+            AuthType = !string.IsNullOrEmpty(_options.CursorToken) ? "api-key" : "interactive",
+        });
     }
 
-    /// <summary>Returns the list of available models by invoking <c>agent --list-models</c>.</summary>
+    /// <summary>
+    /// Returns the list of available models.
+    /// Uses cached models from the last session creation, or falls back to <c>agent --list-models</c>.
+    /// </summary>
     public async Task<List<ModelInfo>> ListModelsAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
@@ -125,14 +143,16 @@ public sealed class CursorClient : IAsyncDisposable
             return customModels.ToList();
         }
 
-        return await Protocol.ProcessManager.ListModelsAsync(_options, cancellationToken).ConfigureAwait(false);
+        if (_cachedModels is { Count: > 0 })
+            return _cachedModels;
+
+        return await ProcessManager.ListModelsAsync(_options, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Returns quota information for the current user.</summary>
     public Task<object> GetQuotaAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        // Quota is not directly exposed by the CLI; return a placeholder.
         return Task.FromResult<object>(new { available = true, message = "Quota not available via CLI" });
     }
 
@@ -140,7 +160,7 @@ public sealed class CursorClient : IAsyncDisposable
     // Session management
     // ────────────────────────────────────────────────────────────────────────
 
-    /// <summary>Creates a new conversation session.</summary>
+    /// <summary>Creates a new conversation session via ACP.</summary>
     /// <param name="config">Session configuration. <see cref="SessionConfig.OnPermissionRequest"/> is required.</param>
     public async Task<CursorSession> CreateSessionAsync(
         SessionConfig config,
@@ -157,17 +177,62 @@ public sealed class CursorClient : IAsyncDisposable
         if (_options.AutoStart && !_started)
             await StartAsync(cancellationToken).ConfigureAwait(false);
 
-        var sessionId = config.SessionId ?? Guid.NewGuid().ToString("N");
+        // Start an in-process MCP server if custom tools are registered
+        InProcessMcpServer? mcpToolServer = null;
+        if (config.Tools is { Count: > 0 })
+        {
+            mcpToolServer = new InProcessMcpServer(config.Tools, _logger);
+            await mcpToolServer.StartAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        // Build MCP server configs (user-defined + in-process tool server)
+        var mcpServers = BuildMcpServerConfigs(config.McpServers, mcpToolServer);
+
+        string sessionId;
+
+        if (_acpConnection is not null)
+        {
+            // Create ACP session on the agent
+            var cwd = _options.Cwd ?? Directory.GetCurrentDirectory();
+            var sessionResult = await _acpConnection.CreateSessionAsync(cwd, mcpServers, cancellationToken)
+                .ConfigureAwait(false);
+
+            sessionId = sessionResult.SessionId;
+
+            // Cache models from session result
+            _cachedModels = _acpConnection.GetModelsFromInit(sessionResult);
+
+            // Set model if specified
+            if (!string.IsNullOrEmpty(config.Model))
+            {
+                var modelId = ResolveModelId(config.Model, sessionResult);
+                if (modelId is not null)
+                {
+                    await _acpConnection.SetConfigOptionAsync(
+                        sessionId, "model", modelId, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        else
+        {
+            // No ACP connection (e.g. unit tests with AutoStart=false).
+            // Create a local-only session; SendAsync will fail if no connection is available.
+            sessionId = config.SessionId ?? Guid.NewGuid().ToString("N");
+        }
+
         config.SessionId = sessionId;
 
-        var session = new CursorSession(sessionId, _options, config, _logger);
+        var session = new CursorSession(
+            sessionId, _options, config, _logger,
+            acpConnection: _acpConnection, mcpToolServer: mcpToolServer);
+
         _sessions[sessionId] = session;
 
-        _logger.LogInformation("Created session {SessionId} (model: {Model})", sessionId, config.Model ?? "default");
+        _logger.LogInformation("Created session {SessionId}", sessionId);
         return session;
     }
 
-    /// <summary>Resumes an existing session by its ID.</summary>
+    /// <summary>Resumes an existing session by its ID via ACP.</summary>
     public async Task<CursorSession> ResumeSessionAsync(
         string sessionId,
         ResumeSessionConfig? config = null,
@@ -186,7 +251,6 @@ public sealed class CursorClient : IAsyncDisposable
                 "ResumeSessionConfig.OnPermissionRequest is required.",
                 nameof(config));
 
-        // Build a SessionConfig from ResumeSessionConfig
         var sessionConfig = new SessionConfig
         {
             SessionId = sessionId,
@@ -197,11 +261,29 @@ public sealed class CursorClient : IAsyncDisposable
             OnUserInputRequest = config.OnUserInputRequest,
         };
 
-        var session = new CursorSession(sessionId, _options, sessionConfig, _logger, resuming: true);
+        // Start in-process MCP server if needed
+        InProcessMcpServer? mcpToolServer = null;
+        if (config.Tools is { Count: > 0 })
+        {
+            mcpToolServer = new InProcessMcpServer(config.Tools, _logger);
+            await mcpToolServer.StartAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        // Build MCP configs and load session via ACP (if connected)
+        if (_acpConnection is not null)
+        {
+            var mcpServers = BuildMcpServerConfigs(config.McpServers, mcpToolServer);
+            await _acpConnection.LoadSessionAsync(sessionId, mcpServers, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var session = new CursorSession(
+            sessionId, _options, sessionConfig, _logger,
+            acpConnection: _acpConnection, mcpToolServer: mcpToolServer, resuming: true);
 
         _sessions[sessionId] = session;
 
-        _logger.LogInformation("Resumed session {SessionId}", sessionId);
+        _logger.LogInformation("Resumed ACP session {SessionId}", sessionId);
         return session;
     }
 
@@ -269,6 +351,75 @@ public sealed class CursorClient : IAsyncDisposable
     }
 
     // ────────────────────────────────────────────────────────────────────────
+    // Helpers
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Builds ACP MCP server configs from user-defined servers and the in-process tool server.
+    /// </summary>
+    private static List<AcpMcpServerConfig> BuildMcpServerConfigs(
+        Dictionary<string, object>? sdkMcpServers,
+        InProcessMcpServer? mcpToolServer)
+    {
+        var configs = new List<AcpMcpServerConfig>();
+
+        if (sdkMcpServers is not null)
+        {
+            foreach (var (name, config) in sdkMcpServers)
+            {
+                if (config is McpLocalServerConfig local)
+                {
+                    configs.Add(new AcpMcpStdioServerConfig
+                    {
+                        Name = name,
+                        Command = local.Command,
+                        Args = local.Args ?? [],
+                        Env = local.Env?.Select(kv => $"{kv.Key}={kv.Value}").ToList() ?? [],
+                    });
+                }
+                else if (config is McpRemoteServerConfig remote)
+                {
+                    configs.Add(new AcpMcpHttpServerConfig
+                    {
+                        Name = name,
+                        Url = remote.Url,
+                        Headers = remote.Headers?.Select(kv => $"{kv.Key}: {kv.Value}").ToList() ?? [],
+                    });
+                }
+            }
+        }
+
+        // Add the in-process tool server as an HTTP MCP server
+        if (mcpToolServer?.BaseUrl is not null)
+        {
+            configs.Add(new AcpMcpHttpServerConfig
+            {
+                Name = "cursor-sdk-tools",
+                Url = mcpToolServer.BaseUrl,
+            });
+        }
+
+        return configs;
+    }
+
+    /// <summary>Resolves a user-provided model name to a full model ID from the available models.</summary>
+    private static string? ResolveModelId(string model, SessionNewResult sessionResult)
+    {
+        if (sessionResult.Models?.AvailableModels is null) return null;
+
+        // Exact match first
+        var exact = sessionResult.Models.AvailableModels
+            .FirstOrDefault(m => m.ModelId.Equals(model, StringComparison.OrdinalIgnoreCase));
+        if (exact is not null) return exact.ModelId;
+
+        // Prefix match (e.g. "claude-sonnet-4" matches "claude-sonnet-4[thinking=true,...]")
+        var prefix = sessionResult.Models.AvailableModels
+            .FirstOrDefault(m => m.ModelId.StartsWith(model, StringComparison.OrdinalIgnoreCase) ||
+                                 m.Name.Equals(model, StringComparison.OrdinalIgnoreCase));
+        return prefix?.ModelId;
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
     // Disposal
     // ────────────────────────────────────────────────────────────────────────
 
@@ -281,10 +432,4 @@ public sealed class CursorClient : IAsyncDisposable
 
     private void ThrowIfDisposed() =>
         ObjectDisposedException.ThrowIf(_disposed, this);
-
-    private void EnsureStarted()
-    {
-        if (!_started && !_options.AutoStart)
-            throw new InvalidOperationException("Call StartAsync() before using the client.");
-    }
 }

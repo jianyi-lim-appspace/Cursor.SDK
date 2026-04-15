@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Cursor.SDK.McpBridge</AssemblyName>
+    <RootNamespace>Cursor.SDK.McpBridge</RootNamespace>
+
+    <!-- NuGet package metadata -->
+    <PackageId>Cursor.SDK.McpBridge</PackageId>
+    <Version>0.1.0</Version>
+    <Description>
+      MCP stdio bridge for Cursor.SDK custom tool execution.
+      Launched by the Cursor CLI as a local MCP server; forwards tool calls
+      to the parent SDK process via TCP IPC.
+    </Description>
+    <PackageTags>cursor;ai;sdk;mcp;tools;bridge</PackageTags>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>cursor-sdk-mcp-bridge</ToolCommandName>
+  </PropertyGroup>
+
+</Project>

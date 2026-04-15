@@ -6,7 +6,6 @@
 
     <!-- NuGet package metadata -->
     <PackageId>Cursor.SDK</PackageId>
-    <Version>0.1.0</Version>
     <Authors>Cursor.SDK Contributors</Authors>
     <Company>Cursor.SDK</Company>
     <Product>Cursor.SDK</Product>

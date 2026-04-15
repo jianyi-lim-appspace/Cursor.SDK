@@ -221,12 +221,45 @@ public sealed class CursorClient : IAsyncDisposable
     {
         ThrowIfDisposed();
 
-        // Returns sessions tracked in-memory during this client's lifetime.
-        var result = _sessions.Values
-            .Select(s => new SessionMetadata { SessionId = s.SessionId })
+        var sessions = _sessions.Values.AsEnumerable();
+
+        if (!string.IsNullOrEmpty(filter?.Cwd))
+            sessions = sessions.Where(s => string.Equals(s.Cwd, filter.Cwd, StringComparison.OrdinalIgnoreCase));
+
+        var result = sessions
+            .Select(s => new SessionMetadata
+            {
+                SessionId = s.SessionId,
+                CreatedAt = s.CreatedAt,
+                UpdatedAt = s.UpdatedAt,
+                Model = s.Model,
+                Cwd = s.Cwd,
+            })
             .ToList();
 
         return Task.FromResult(result);
+    }
+
+    /// <summary>Returns metadata for a single session, or <c>null</c> if no session with that ID exists.</summary>
+    public Task<SessionMetadata?> GetSessionMetadataAsync(string sessionId, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        ArgumentException.ThrowIfNullOrEmpty(sessionId);
+
+        SessionMetadata? metadata = null;
+        if (_sessions.TryGetValue(sessionId, out var session))
+        {
+            metadata = new SessionMetadata
+            {
+                SessionId = session.SessionId,
+                CreatedAt = session.CreatedAt,
+                UpdatedAt = session.UpdatedAt,
+                Model = session.Model,
+                Cwd = session.Cwd,
+            };
+        }
+
+        return Task.FromResult(metadata);
     }
 
     /// <summary>Deletes a persisted session and removes it from memory.</summary>

@@ -1,0 +1,16 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Pack NuGet",
+      "type": "shell",
+      "command": "dotnet pack src/Cursor.SDK/Cursor.SDK.csproj --configuration Release --output nupkg",
+      "group": "build",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "problemMatcher": "$msCompile"
+    }
+  ]
+}

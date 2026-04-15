@@ -45,6 +45,18 @@ public sealed class CursorSession : IAsyncDisposable
     /// <summary>Unique identifier for this session.</summary>
     public string SessionId { get; }
 
+    /// <summary>UTC time when this session was created.</summary>
+    internal DateTimeOffset CreatedAt { get; }
+
+    /// <summary>UTC time when this session last completed a message turn.</summary>
+    internal DateTimeOffset UpdatedAt { get; private set; }
+
+    /// <summary>Model identifier configured for this session.</summary>
+    internal string? Model { get; }
+
+    /// <summary>Working directory for this session.</summary>
+    internal string? Cwd { get; }
+
     internal CursorSession(
         string sessionId,
         CursorClientOptions clientOptions,
@@ -57,6 +69,10 @@ public sealed class CursorSession : IAsyncDisposable
         _config = config;
         _logger = logger;
         _permissionHandler = config.OnPermissionRequest;
+        CreatedAt = DateTimeOffset.UtcNow;
+        UpdatedAt = CreatedAt;
+        Model = config.Model;
+        Cwd = clientOptions.Cwd;
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -238,6 +254,7 @@ public sealed class CursorSession : IAsyncDisposable
         {
             _currentTransport = null;
             await transport.DisposeAsync().ConfigureAwait(false);
+            UpdatedAt = DateTimeOffset.UtcNow;
         }
 
         return messageId;

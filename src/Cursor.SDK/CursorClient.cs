@@ -272,8 +272,9 @@ public sealed class CursorClient : IAsyncDisposable
         // Build MCP configs and load session via ACP (if connected)
         if (_acpConnection is not null)
         {
+            var cwd = _options.Cwd ?? Directory.GetCurrentDirectory();
             var mcpServers = BuildMcpServerConfigs(config.McpServers, mcpToolServer);
-            await _acpConnection.LoadSessionAsync(sessionId, mcpServers, cancellationToken)
+            await _acpConnection.LoadSessionAsync(sessionId, cwd, mcpServers, cancellationToken)
                 .ConfigureAwait(false);
         }
 

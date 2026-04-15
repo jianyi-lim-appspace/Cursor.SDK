@@ -338,6 +338,9 @@ internal sealed class SessionLoadParams
     [JsonPropertyName("sessionId")]
     public required string SessionId { get; set; }
 
+    [JsonPropertyName("cwd")]
+    public string Cwd { get; set; } = string.Empty;
+
     [JsonPropertyName("mcpServers")]
     public List<AcpMcpServerConfig> McpServers { get; set; } = [];
 }

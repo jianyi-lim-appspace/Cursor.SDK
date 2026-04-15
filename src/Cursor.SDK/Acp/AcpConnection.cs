@@ -141,6 +141,7 @@ internal sealed class AcpConnection : IAsyncDisposable
     /// <summary>Resumes an existing ACP session.</summary>
     public async Task<SessionNewResult> LoadSessionAsync(
         string sessionId,
+        string cwd,
         List<AcpMcpServerConfig>? mcpServers = null,
         CancellationToken cancellationToken = default)
     {
@@ -151,6 +152,7 @@ internal sealed class AcpConnection : IAsyncDisposable
             new SessionLoadParams
             {
                 SessionId = sessionId,
+                Cwd = cwd,
                 McpServers = mcpServers ?? [],
             },
             cancellationToken).ConfigureAwait(false);

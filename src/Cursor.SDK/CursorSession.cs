@@ -304,10 +304,9 @@ public sealed class CursorSession : IAsyncDisposable
 
             case SessionUpdateKind.ToolCall:
             {
-                var toolCallId = update.TryGetProperty("toolCallId", out var tcId)
-                    ? tcId.GetString() ?? "" : "";
-                var title = update.TryGetProperty("title", out var t)
-                    ? t.GetString() ?? "" : "";
+                var toolCallId = GetString(update, "toolCallId") ?? "";
+                var title = GetString(update, "title") ?? "";
+                var toolKind = GetString(update, "kind");
 
                 AppendAndDispatch(new ToolExecutionStartEvent
                 {
@@ -317,6 +316,7 @@ public sealed class CursorSession : IAsyncDisposable
                     {
                         ToolCallId = toolCallId,
                         ToolName = title,
+                        Kind = toolKind,
                     },
                 });
                 break;
@@ -324,15 +324,37 @@ public sealed class CursorSession : IAsyncDisposable
 
             case SessionUpdateKind.ToolCallUpdate:
             {
-                var toolCallId = update.TryGetProperty("toolCallId", out var tcId)
-                    ? tcId.GetString() ?? "" : "";
-                var status = update.TryGetProperty("status", out var s)
-                    ? s.GetString() : null;
-                var title = update.TryGetProperty("title", out var t)
-                    ? t.GetString() : null;
+                var toolCallId = GetString(update, "toolCallId") ?? "";
+                var status = GetString(update, "status");
+                var title = GetString(update, "title");
+                var toolKind = GetString(update, "kind");
 
                 if (status is "completed" or "failed")
                 {
+                    var succeeded = status == "completed";
+
+                    // Extract result content from ACP content blocks
+                    ToolExecutionResult? result = null;
+                    ToolExecutionError? error = null;
+
+                    if (succeeded)
+                    {
+                        var contentText = ExtractToolCallContent(update);
+                        if (contentText is not null)
+                        {
+                            result = new ToolExecutionResult
+                            {
+                                Content = contentText,
+                                DetailedContent = contentText,
+                            };
+                        }
+                    }
+                    else
+                    {
+                        var errorText = ExtractToolCallContent(update) ?? "Tool execution failed";
+                        error = new ToolExecutionError { Message = errorText };
+                    }
+
                     AppendAndDispatch(new ToolExecutionCompleteEvent
                     {
                         Id = Guid.NewGuid(),
@@ -341,7 +363,10 @@ public sealed class CursorSession : IAsyncDisposable
                         {
                             ToolCallId = toolCallId,
                             ToolName = title,
-                            IsError = status == "failed",
+                            Success = succeeded,
+                            Result = result,
+                            Error = error,
+                            Kind = toolKind,
                         },
                     });
                 }
@@ -435,6 +460,51 @@ public sealed class CursorSession : IAsyncDisposable
     // ────────────────────────────────────────────────────────────────────────
     // Helpers
     // ────────────────────────────────────────────────────────────────────────
+
+    private static string? GetString(JsonElement el, string propertyName)
+        => el.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString()
+            : null;
+
+    /// <summary>
+    /// Extracts text from ACP tool_call_update content blocks.
+    /// ACP sends: <c>"content": [{"type":"content","content":{"type":"text","text":"..."}}]</c>
+    /// or diff blocks, terminal blocks, etc.
+    /// </summary>
+    private static string? ExtractToolCallContent(JsonElement update)
+    {
+        if (!update.TryGetProperty("content", out var contentArr) ||
+            contentArr.ValueKind != JsonValueKind.Array)
+            return null;
+
+        var sb = new System.Text.StringBuilder();
+        foreach (var block in contentArr.EnumerateArray())
+        {
+            var blockType = GetString(block, "type");
+
+            if (blockType == "content" &&
+                block.TryGetProperty("content", out var inner))
+            {
+                var innerType = GetString(inner, "type");
+                if (innerType == "text")
+                {
+                    var text = GetString(inner, "text");
+                    if (text is not null) sb.Append(text);
+                }
+            }
+            else if (blockType == "diff")
+            {
+                var path = GetString(block, "path") ?? "";
+                sb.Append($"[diff: {path}]");
+            }
+            else if (blockType == "terminal")
+            {
+                sb.Append("[terminal output]");
+            }
+        }
+
+        return sb.Length > 0 ? sb.ToString() : null;
+    }
 
     private static string? ExtractTextContent(JsonElement update)
     {

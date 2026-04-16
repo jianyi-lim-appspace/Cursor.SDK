@@ -124,6 +124,8 @@ internal sealed class AcpConnection : IAsyncDisposable
     public async Task<SessionNewResult> CreateSessionAsync(
         string cwd,
         List<AcpMcpServerConfig>? mcpServers = null,
+        SystemMessageConfig? systemMessage = null,
+        InfiniteSessionConfig? infiniteSessions = null,
         CancellationToken cancellationToken = default)
     {
         EnsureConnected();
@@ -134,6 +136,8 @@ internal sealed class AcpConnection : IAsyncDisposable
             {
                 Cwd = cwd,
                 McpServers = mcpServers ?? [],
+                SystemMessage = systemMessage,
+                InfiniteSessions = infiniteSessions,
             },
             cancellationToken).ConfigureAwait(false);
     }
@@ -197,6 +201,21 @@ internal sealed class AcpConnection : IAsyncDisposable
             "session/cancel",
             new SessionCancelParams { SessionId = sessionId },
             cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Retrieves cumulative usage metrics for a session.</summary>
+#pragma warning disable CSDK001 // Experimental API
+    public async Task<UsageGetMetricsResult> GetUsageMetricsAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureConnected();
+
+        return await _transport!.SendRequestAsync<UsageGetMetricsResult>(
+            "session/usage/getMetrics",
+            new SessionUsageGetMetricsParams { SessionId = sessionId },
+            cancellationToken).ConfigureAwait(false);
+#pragma warning restore CSDK001
     }
 
     /// <summary>Sets a config option (e.g. model, mode) on a session.</summary>

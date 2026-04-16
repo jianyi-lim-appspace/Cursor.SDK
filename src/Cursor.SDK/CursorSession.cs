@@ -46,6 +46,11 @@ public sealed class CursorSession : IAsyncDisposable
     private readonly SemaphoreSlim _mcpCompleteSignal = new(0, 1);
 
     private volatile PermissionRequestHandler? _permissionHandler;
+    private volatile ElicitationHandler? _elicitationHandler;
+    private volatile UserInputHandler? _userInputHandler;
+
+    /// <summary>Host capabilities reported by the agent.</summary>
+    public SessionCapabilities Capabilities { get; private set; } = new();
 
     private ImmutableArray<Action<object>> _eventHandlers = [];
     private readonly object _handlersLock = new();
@@ -88,6 +93,8 @@ public sealed class CursorSession : IAsyncDisposable
         _acpConnection = acpConnection;
         _mcpToolServer = mcpToolServer;
         _permissionHandler = config.OnPermissionRequest;
+        _elicitationHandler = config.OnElicitationRequest;
+        _userInputHandler = config.OnUserInputRequest;
         CreatedAt = DateTimeOffset.UtcNow;
         UpdatedAt = CreatedAt;
         Model = config.Model;
@@ -191,6 +198,68 @@ public sealed class CursorSession : IAsyncDisposable
         {
             throw new TimeoutException($"SendAndWaitAsync timed out after {timeout}");
         }
+    }
+
+    /// <summary>
+    /// Changes the model for this session. The new model takes effect for the next message.
+    /// Conversation history is preserved.
+    /// </summary>
+    /// <param name="model">Model ID to switch to (e.g., "claude-sonnet-4-6", "gpt-4o").</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <example>
+    /// <code>
+    /// await session.SetModelAsync("claude-sonnet-4-6");
+    /// </code>
+    /// </example>
+    public async Task SetModelAsync(string model, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed != 0, this);
+        ArgumentException.ThrowIfNullOrEmpty(model);
+
+        if (_acpConnection is null)
+            throw new InvalidOperationException("SetModelAsync requires an ACP connection.");
+
+        await _acpConnection.SetConfigOptionAsync(SessionId, "model", model, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Changes the execution mode for this session.
+    /// </summary>
+    /// <param name="mode">Mode identifier (e.g., "normal", "plan", "ask").</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <example>
+    /// <code>
+    /// await session.SetModeAsync("plan");  // switch to planning mode
+    /// await session.SetModeAsync("ask");   // switch to Q&amp;A mode
+    /// </code>
+    /// </example>
+    public async Task SetModeAsync(string mode, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed != 0, this);
+        ArgumentException.ThrowIfNullOrEmpty(mode);
+
+        if (_acpConnection is null)
+            throw new InvalidOperationException("SetModeAsync requires an ACP connection.");
+
+        await _acpConnection.SetConfigOptionAsync(SessionId, "mode", mode, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Retrieves cumulative usage metrics for this session, including total cost,
+    /// request counts, per-model token breakdowns, and code change statistics.
+    /// </summary>
+    [System.Diagnostics.CodeAnalysis.Experimental(Diagnostics.Experimental)]
+    public async Task<UsageGetMetricsResult> GetUsageMetricsAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed != 0, this);
+
+        if (_acpConnection is null)
+            throw new InvalidOperationException("Usage metrics require an ACP connection.");
+
+        return await _acpConnection.GetUsageMetricsAsync(SessionId, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -622,6 +691,126 @@ public sealed class CursorSession : IAsyncDisposable
                 }
                 break;
             }
+
+            case SessionUpdateKind.Plan:
+            {
+                var content = ExtractTextContent(update);
+                var planTitle = GetString(update, "title");
+                var planId = GetString(update, "id");
+                // Infer operation: if content is present it's create/update, otherwise could be delete
+                var operation = content is not null ? "update" : "delete";
+                if (planId is not null && content is not null)
+                    operation = "create";
+
+                AppendAndDispatch(new SessionPlanChangedEvent
+                {
+                    Id = Guid.NewGuid(),
+                    Timestamp = now,
+                    Data = new SessionPlanChangedData
+                    {
+                        Operation = operation,
+                        Content = content,
+                        Title = planTitle,
+                        Id = planId,
+                    },
+                });
+                break;
+            }
+
+            case SessionUpdateKind.CurrentModeUpdate:
+            {
+                var modeId = GetString(update, "modeId") ?? "";
+                var modeName = GetString(update, "modeName");
+
+                AppendAndDispatch(new SessionModeChangedEvent
+                {
+                    Id = Guid.NewGuid(),
+                    Timestamp = now,
+                    Data = new SessionModeChangedData
+                    {
+                        NewMode = modeId,
+                        ModeName = modeName,
+                    },
+                });
+                break;
+            }
+
+            case SessionUpdateKind.ConfigOptionUpdate:
+            {
+                var configId = GetString(update, "configId") ?? "";
+                var value = GetString(update, "value") ?? "";
+                var name = GetString(update, "name");
+
+                AppendAndDispatch(new ConfigOptionUpdateEvent
+                {
+                    Id = Guid.NewGuid(),
+                    Timestamp = now,
+                    Data = new ConfigOptionUpdateData
+                    {
+                        ConfigId = configId,
+                        Value = value,
+                        Name = name,
+                    },
+                });
+                break;
+            }
+
+            case SessionUpdateKind.AvailableCommandsUpdate:
+            {
+                var commands = new List<CommandsChangedCommand>();
+                if (update.TryGetProperty("commands", out var cmdsArr) &&
+                    cmdsArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var cmd in cmdsArr.EnumerateArray())
+                    {
+                        var cmdName = GetString(cmd, "name");
+                        if (cmdName is not null)
+                        {
+                            commands.Add(new CommandsChangedCommand
+                            {
+                                Name = cmdName,
+                                Description = GetString(cmd, "description"),
+                            });
+                        }
+                    }
+                }
+
+                AppendAndDispatch(new CommandsChangedEvent
+                {
+                    Id = Guid.NewGuid(),
+                    Timestamp = now,
+                    Data = new CommandsChangedData { Commands = [.. commands] },
+                });
+                break;
+            }
+
+            case SessionUpdateKind.SessionInfoUpdate:
+            {
+                // Extract info from the update — may be a nested "info" object or top-level fields
+                var infoType = GetString(update, "infoType") ?? "status";
+                var message = GetString(update, "message") ?? "";
+
+                // Try nested info object if top-level fields are empty
+                if (string.IsNullOrEmpty(message) &&
+                    update.TryGetProperty("info", out var infoObj) &&
+                    infoObj.ValueKind == JsonValueKind.Object)
+                {
+                    infoType = GetString(infoObj, "infoType") ?? infoType;
+                    message = GetString(infoObj, "message") ?? infoObj.GetRawText();
+                }
+
+                AppendAndDispatch(new SessionInfoEvent
+                {
+                    Id = Guid.NewGuid(),
+                    Timestamp = now,
+                    Data = new SessionInfoData
+                    {
+                        InfoType = infoType,
+                        Message = message,
+                    },
+                });
+                break;
+            }
         }
     }
 
@@ -631,6 +820,8 @@ public sealed class CursorSession : IAsyncDisposable
         return request.Method switch
         {
             "session/request_permission" => await HandlePermissionRequest(request).ConfigureAwait(false),
+            "session/elicitation" or "session/ui_elicitation" => await HandleElicitationRequest(request).ConfigureAwait(false),
+            "session/ask_user" or "session/user_input" => await HandleUserInputRequest(request).ConfigureAwait(false),
             _ => new object(), // accept unknown methods gracefully
         };
     }
@@ -705,6 +896,90 @@ public sealed class CursorSession : IAsyncDisposable
         {
             Outcome = new PermissionOutcome { OutcomeKind = "dismissed" },
         };
+    }
+
+    private async Task<object?> HandleElicitationRequest(JsonRpcMessage request)
+    {
+        var handler = _elicitationHandler;
+        if (handler is null)
+        {
+            // No handler registered — cancel the elicitation
+            return new { action = "cancel" };
+        }
+
+        var context = new ElicitationContext { SessionId = SessionId };
+
+        if (request.Params is { } p)
+        {
+            context.Message = p.TryGetProperty("message", out var msg) ? msg.GetString() : null;
+            context.Mode = p.TryGetProperty("mode", out var mode) ? mode.GetString() : null;
+            context.ElicitationSource = p.TryGetProperty("elicitationSource", out var src) ? src.GetString() : null;
+
+            if (p.TryGetProperty("requestedSchema", out var schema))
+                context.RequestedSchema = schema.Clone();
+        }
+
+        try
+        {
+            var result = await handler(context).ConfigureAwait(false);
+            return new
+            {
+                action = result.Action switch
+                {
+                    SessionUiElicitationResultAction.Accept => "accept",
+                    SessionUiElicitationResultAction.Decline => "decline",
+                    _ => "cancel",
+                },
+                content = result.Content,
+            };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Elicitation handler threw; cancelling");
+            return new { action = "cancel" };
+        }
+    }
+
+    private async Task<object?> HandleUserInputRequest(JsonRpcMessage request)
+    {
+        var handler = _userInputHandler;
+        if (handler is null)
+        {
+            // No handler registered — return empty answer
+            return new { answer = (string?)null };
+        }
+
+        var userRequest = new UserInputRequest();
+
+        if (request.Params is { } p)
+        {
+            userRequest.Question = p.TryGetProperty("question", out var q) ? q.GetString() : null;
+            userRequest.AllowFreeform = !p.TryGetProperty("allowFreeform", out var af) || af.GetBoolean();
+
+            if (p.TryGetProperty("choices", out var choices) &&
+                choices.ValueKind == JsonValueKind.Array)
+            {
+                userRequest.Choices = [];
+                foreach (var c in choices.EnumerateArray())
+                {
+                    var val = c.GetString();
+                    if (val is not null)
+                        userRequest.Choices.Add(val);
+                }
+            }
+        }
+
+        try
+        {
+            var result = await handler(userRequest, new UserInputInvocation { SessionId = SessionId })
+                .ConfigureAwait(false);
+            return new { answer = result.Answer, wasFreeform = result.WasFreeform };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "User input handler threw; returning null answer");
+            return new { answer = (string?)null };
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────────

@@ -193,7 +193,8 @@ public sealed class CursorClient : IAsyncDisposable
         {
             // Create ACP session on the agent
             var cwd = _options.Cwd ?? Directory.GetCurrentDirectory();
-            var sessionResult = await _acpConnection.CreateSessionAsync(cwd, mcpServers, cancellationToken)
+            var sessionResult = await _acpConnection.CreateSessionAsync(
+                cwd, mcpServers, config.SystemMessage, config.InfiniteSessions, cancellationToken)
                 .ConfigureAwait(false);
 
             sessionId = sessionResult.SessionId;

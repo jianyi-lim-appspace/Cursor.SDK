@@ -68,12 +68,43 @@ public sealed class SessionListFilter
 
 public sealed class SystemMessageConfig
 {
+    /// <summary>How to apply the content: append to or replace the default system message.</summary>
+    [JsonPropertyName("mode")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SystemMessageMode? Mode { get; set; }
+
+    /// <summary>Custom system message content.</summary>
+    [JsonPropertyName("content")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Content { get; set; }
+}
+
+/// <summary>How the system message content is applied.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<SystemMessageMode>))]
+public enum SystemMessageMode
+{
+    /// <summary>Append content to the default system message.</summary>
+    [JsonStringEnumMemberName("append")] Append,
+
+    /// <summary>Replace the default system message entirely.</summary>
+    [JsonStringEnumMemberName("replace")] Replace,
 }
 
 public sealed class InfiniteSessionConfig
 {
+    /// <summary>Whether infinite sessions (auto-compaction) are enabled.</summary>
+    [JsonPropertyName("enabled")]
     public bool Enabled { get; set; } = true;
+
+    /// <summary>Token ratio threshold at which background compaction starts (0.0-1.0).</summary>
+    [JsonPropertyName("backgroundCompactionThreshold")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BackgroundCompactionThreshold { get; set; }
+
+    /// <summary>Token ratio threshold at which the context buffer is considered exhausted (0.0-1.0).</summary>
+    [JsonPropertyName("bufferExhaustionThreshold")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BufferExhaustionThreshold { get; set; }
 }
 
 public sealed class MessageOptions
@@ -208,6 +239,22 @@ public sealed class UserInputResponse
 }
 
 public delegate Task<UserInputResponse> UserInputHandler(UserInputRequest request, UserInputInvocation invocation);
+
+// ── Session Capabilities ─────────────────────────────────────────────────────
+
+/// <summary>Host capabilities reported by the agent.</summary>
+public sealed class SessionCapabilities
+{
+    /// <summary>UI-related capabilities.</summary>
+    public SessionUiCapabilities? Ui { get; set; }
+}
+
+/// <summary>UI-specific capability flags for a session.</summary>
+public sealed class SessionUiCapabilities
+{
+    /// <summary>Whether the host supports interactive elicitation dialogs.</summary>
+    public bool? Elicitation { get; set; }
+}
 
 // ── Session event handler ─────────────────────────────────────────────────────
 

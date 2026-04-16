@@ -207,6 +207,14 @@ internal sealed class SessionNewParams
 
     [JsonPropertyName("mcpServers")]
     public List<AcpMcpServerConfig> McpServers { get; set; } = [];
+
+    [JsonPropertyName("systemMessage")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SystemMessageConfig? SystemMessage { get; set; }
+
+    [JsonPropertyName("infiniteSessions")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public InfiniteSessionConfig? InfiniteSessions { get; set; }
 }
 
 /// <summary>
@@ -416,6 +424,14 @@ internal sealed class SessionSetConfigOptionParams
 
     [JsonPropertyName("value")]
     public required string Value { get; set; }
+}
+
+// ── session/usage/getMetrics ─────────────────────────────────────────────────
+
+internal sealed class SessionUsageGetMetricsParams
+{
+    [JsonPropertyName("sessionId")]
+    public required string SessionId { get; set; }
 }
 
 // ── session/update (notification: agent → client) ────────────────────────────

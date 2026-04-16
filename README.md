@@ -220,15 +220,35 @@ session.On(evt =>
 
 | Event | Type Constant | Key Data Fields |
 |---|---|---|
+| **Messaging** | | |
 | `AssistantMessageDeltaEvent` | `assistant.message_delta` | `DeltaContent` |
-| `AssistantMessageEvent` | `assistant.message` | `Content`, `MessageId` |
+| `AssistantMessageEvent` | `assistant.message` | `Content` |
+| `UserMessageEvent` | `user.message` | `Content` |
+| **Tool Execution** | | |
 | `ToolExecutionStartEvent` | `tool.execution_start` | `ToolCallId`, `ToolName`, `Kind`, `Arguments`, `McpServerName` |
-| `ToolExecutionCompleteEvent` | `tool.execution_complete` | `ToolCallId`, `Success`, `Result` (Content/DetailedContent), `Error` (Message/Code) |
+| `ToolExecutionCompleteEvent` | `tool.execution_complete` | `ToolCallId`, `Success`, `Result`, `Error` |
+| **Session Lifecycle** | | |
 | `SessionStartEvent` | `session.start` | `SessionId`, `SelectedModel` |
 | `SessionIdleEvent` | `session.idle` | (turn complete) |
 | `SessionErrorEvent` | `session.error` | `ErrorType`, `Message` |
-| `UserMessageEvent` | `user.message` | `Content` |
 | `AbortEvent` | `abort` | `Reason` |
+| **Session State** | | |
+| `SessionPlanChangedEvent` | `session.plan_changed` | `Operation`, `Content`, `Title` |
+| `SessionModeChangedEvent` | `session.mode_changed` | `PreviousMode`, `NewMode`, `ModeName` |
+| `ConfigOptionUpdateEvent` | `config.option_update` | `ConfigId`, `Value`, `Name` |
+| `CommandsChangedEvent` | `commands.changed` | `Commands[]` (Name, Description) |
+| `SessionInfoEvent` | `session.info` | `InfoType`, `Message`, `Url` |
+| `SessionTitleChangedEvent` | `session.title_changed` | `Title` |
+| `SessionWarningEvent` | `session.warning` | `WarningType`, `Message`, `Url` |
+| `CapabilitiesChangedEvent` | `capabilities.changed` | `Ui` (Elicitation) |
+| **Usage & Metrics** | | |
+| `AssistantUsageEvent` | `assistant.usage` | `Model`, `InputTokens`, `OutputTokens`, `Cost`, `Duration`, `TtftMs` |
+| `SessionUsageInfoEvent` | `session.usage_info` | `TokenLimit`, `CurrentTokens`, `MessagesLength`, `ToolDefinitionsTokens`, `IsInitial` |
+| `SessionCompactionStartEvent` | `session.compaction_start` | `SystemTokens`, `ConversationTokens`, `ToolDefinitionsTokens` |
+| `SessionCompactionCompleteEvent` | `session.compaction_complete` | `Success`, `PreCompactionTokens`, `PostCompactionTokens`, `CompactionTokensUsed` |
+| **MCP** | | |
+| `SessionMcpServersLoadedEvent` | `session.mcp_servers_loaded` | `Servers` |
+| `SessionMcpServerStatusChangedEvent` | `session.mcp_server_status_changed` | `ServerName`, `Status`, `Error` |
 
 ### Copilot SDK Compatibility
 
@@ -237,6 +257,173 @@ The event types match the GitHub Copilot SDK contract. `ToolExecutionCompleteDat
 - `Result` (`ToolExecutionCompleteResult`) — serialized identically via `SafeSerialize`
 - `Error` (`ToolExecutionCompleteError`) — with `Message` and `Code`
 - `ToolTelemetry`, `Model`, `InteractionId`, `ParentToolCallId` — all present for compatibility
+
+## Usage Tracking
+
+Monitor per-API-call token usage, costs, and latency in real time:
+
+```csharp
+session.On(evt =>
+{
+    if (evt is AssistantUsageEvent usage)
+    {
+        Console.WriteLine($"Model: {usage.Data.Model}");
+        Console.WriteLine($"Tokens: {usage.Data.InputTokens} in / {usage.Data.OutputTokens} out");
+        Console.WriteLine($"Cache: {usage.Data.CacheReadTokens} read / {usage.Data.CacheWriteTokens} write");
+        Console.WriteLine($"Cost: {usage.Data.Cost} | Duration: {usage.Data.Duration}ms");
+        Console.WriteLine($"TTFT: {usage.Data.TtftMs}ms");
+    }
+
+    if (evt is SessionUsageInfoEvent info)
+    {
+        Console.WriteLine($"Context: {info.Data.CurrentTokens}/{info.Data.TokenLimit} tokens");
+        Console.WriteLine($"Messages: {info.Data.MessagesLength}");
+    }
+});
+```
+
+Query cumulative session metrics on demand:
+
+```csharp
+#pragma warning disable CSDK001 // Experimental API
+var metrics = await session.GetUsageMetricsAsync();
+Console.WriteLine($"Total requests: {metrics.TotalUserRequests}");
+Console.WriteLine($"Total cost: {metrics.TotalPremiumRequestCost}");
+Console.WriteLine($"Total API time: {metrics.TotalApiDurationMs}");
+Console.WriteLine($"Code changes: +{metrics.CodeChanges.LinesAdded} / -{metrics.CodeChanges.LinesRemoved}");
+
+foreach (var (model, m) in metrics.ModelMetrics)
+{
+    Console.WriteLine($"  {model}: {m.Requests.Count} requests, {m.Usage.InputTokens} in / {m.Usage.OutputTokens} out");
+}
+#pragma warning restore CSDK001
+```
+
+## Session State Events
+
+Track plan changes, mode switches, config updates, and available commands:
+
+```csharp
+session.On(evt =>
+{
+    switch (evt)
+    {
+        case SessionPlanChangedEvent plan:
+            Console.WriteLine($"Plan [{plan.Data.Operation}]: {plan.Data.Title}");
+            if (plan.Data.Content is not null)
+                Console.WriteLine(plan.Data.Content);
+            break;
+
+        case SessionModeChangedEvent mode:
+            Console.WriteLine($"Mode: {mode.Data.PreviousMode} → {mode.Data.NewMode}");
+            break;
+
+        case ConfigOptionUpdateEvent config:
+            Console.WriteLine($"Config [{config.Data.ConfigId}]: {config.Data.Value}");
+            break;
+
+        case CommandsChangedEvent cmds:
+            Console.WriteLine($"Available commands: {string.Join(", ", cmds.Data.Commands.Select(c => c.Name))}");
+            break;
+
+        case SessionTitleChangedEvent title:
+            Console.WriteLine($"Title: {title.Data.Title}");
+            break;
+
+        case SessionWarningEvent warning:
+            Console.WriteLine($"Warning [{warning.Data.WarningType}]: {warning.Data.Message}");
+            break;
+
+        case SessionInfoEvent info:
+            Console.WriteLine($"Info [{info.Data.InfoType}]: {info.Data.Message}");
+            break;
+    }
+});
+```
+
+## Switching Models and Modes
+
+Change the model or execution mode mid-session:
+
+```csharp
+// Switch model — takes effect on the next message
+await session.SetModelAsync("claude-sonnet-4-6");
+await session.SetModelAsync("gpt-4o");
+
+// Switch mode
+await session.SetModeAsync("plan");  // read-only planning mode
+await session.SetModeAsync("ask");   // Q&A mode
+await session.SetModeAsync("normal"); // back to normal
+```
+
+## System Message and Infinite Sessions
+
+Customize the system prompt and enable auto-compaction at session creation:
+
+```csharp
+await using var session = await client.CreateSessionAsync(new SessionConfig
+{
+    Model = "claude-sonnet-4-6",
+    OnPermissionRequest = PermissionHandler.ApproveAll,
+
+    // Append custom instructions to the default system message
+    SystemMessage = new SystemMessageConfig
+    {
+        Mode = SystemMessageMode.Append,
+        Content = "Always respond in bullet points. Prefer concise answers.",
+    },
+
+    // Enable infinite sessions with custom thresholds
+    InfiniteSessions = new InfiniteSessionConfig
+    {
+        Enabled = true,
+        BackgroundCompactionThreshold = 0.7,  // compact at 70% context usage
+        BufferExhaustionThreshold = 0.9,      // hard limit at 90%
+    },
+});
+```
+
+## Elicitation and User Input
+
+Handle structured user input requests from the agent. The SDK dispatches to your handlers when the agent needs clarification:
+
+```csharp
+await using var session = await client.CreateSessionAsync(new SessionConfig
+{
+    Model = "claude-sonnet-4-6",
+    OnPermissionRequest = PermissionHandler.ApproveAll,
+
+    // Handle structured form dialogs (confirm, select, free-form input)
+    OnElicitationRequest = async context =>
+    {
+        Console.WriteLine($"Agent asks: {context.Message}");
+        // Return user's response
+        return new ElicitationResult
+        {
+            Action = SessionUiElicitationResultAction.Accept,
+            Content = new Dictionary<string, object> { ["confirmed"] = true },
+        };
+    },
+
+    // Handle simple text questions (ask_user tool)
+    OnUserInputRequest = async (request, invocation) =>
+    {
+        Console.WriteLine($"Question: {request.Question}");
+        Console.Write("> ");
+        var answer = Console.ReadLine();
+        return new UserInputResponse { Answer = answer };
+    },
+});
+```
+
+Check host capabilities before relying on elicitation:
+
+```csharp
+if (session.Capabilities.Ui?.Elicitation == true)
+{
+    // Agent supports interactive dialogs
+}
+```
 
 ## Permission Handling
 
@@ -274,10 +461,14 @@ CursorClient
 
 CursorSession
 ├── SessionId                     (string)
+├── Capabilities                  (SessionCapabilities — Ui.Elicitation, etc.)
 ├── On(Action<object>)            → IDisposable
 ├── SendAsync()                   → string (messageId)
 ├── SendAndWaitAsync()            → AssistantMessageEvent?
+├── SetModelAsync(model)          → switch model mid-session
+├── SetModeAsync(mode)            → switch mode (normal/plan/ask)
 ├── GetMessagesAsync()            → IReadOnlyList<SessionEvent>
+├── GetUsageMetricsAsync()        → UsageGetMetricsResult (experimental)
 ├── AbortAsync()                  → sends session/cancel
 └── DisposeAsync()
 ```
@@ -295,13 +486,20 @@ CursorSession
 └───────┬─────────────────────────┬───────────────┘
         │ stdio                   │ HTTP
         ▼                         ▼
-┌───────────────────────────────────────────────┐
-│              agent acp (single process)         │
-│  ├── session/new, session/prompt               │
-│  ├── session/update notifications (streaming)  │
-│  ├── session/request_permission (permissions)  │
-│  └── MCP tool calls (via HTTP to SDK)          │
-└───────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────┐
+│               agent acp (single process)          │
+│  ├── session/new, session/prompt, session/cancel  │
+│  ├── session/usage/getMetrics (usage RPC)         │
+│  ├── session/update notifications:                │
+│  │     agent_message_chunk, tool_call,            │
+│  │     plan, current_mode_update,                 │
+│  │     config_option_update, available_commands,  │
+│  │     session_info_update                        │
+│  ├── session/request_permission (permissions)     │
+│  ├── session/elicitation (user dialogs)           │
+│  ├── session/ask_user (user input)                │
+│  └── MCP tool calls (via HTTP to SDK)             │
+└───────────────────────────────────────────────────┘
 ```
 
 ## License

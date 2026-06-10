@@ -26,6 +26,7 @@ internal sealed class InProcessMcpServer : IAsyncDisposable
 {
     private readonly Dictionary<string, AIFunction> _tools;
     private readonly ILogger _logger;
+    private readonly TimeSpan _invocationTimeout;
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _acceptTask;
@@ -54,10 +55,11 @@ internal sealed class InProcessMcpServer : IAsyncDisposable
     /// <summary>The port the server is listening on.</summary>
     public int Port { get; private set; }
 
-    public InProcessMcpServer(IEnumerable<AIFunction> tools, ILogger logger)
+    public InProcessMcpServer(IEnumerable<AIFunction> tools, ILogger logger, TimeSpan? invocationTimeout = null)
     {
         _tools = tools.ToDictionary(t => t.Name);
         _logger = logger;
+        _invocationTimeout = invocationTimeout ?? TimeSpan.FromSeconds(120);
     }
 
     /// <summary>Starts the HTTP MCP server on a random available port.</summary>
@@ -262,7 +264,17 @@ internal sealed class InProcessMcpServer : IAsyncDisposable
                     args[prop.Name] = prop.Value;
             }
 
-            var result = await tool.InvokeAsync(args).ConfigureAwait(false);
+            object? result;
+            try
+            {
+                result = await tool.InvokeAsync(args).AsTask()
+                    .WaitAsync(_invocationTimeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                throw new TimeoutException(
+                    $"Tool '{toolName}' invocation timed out after {_invocationTimeout.TotalSeconds:0}s");
+            }
 
             var resultText = result switch
             {

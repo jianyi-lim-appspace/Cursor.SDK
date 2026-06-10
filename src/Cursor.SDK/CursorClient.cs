@@ -117,15 +117,70 @@ public sealed class CursorClient : IAsyncDisposable
     // Auth & Models
     // ────────────────────────────────────────────────────────────────────────
 
-    /// <summary>Returns the authentication status. With ACP, authentication happens during <see cref="StartAsync"/>.</summary>
-    public Task<GetAuthStatusResponse> GetAuthStatusAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Returns the authentication status by running <c>agent status --format json</c>.
+    /// Falls back to the ACP connection state if the CLI call fails.
+    /// </summary>
+    public async Task<GetAuthStatusResponse> GetAuthStatusAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        return Task.FromResult(new GetAuthStatusResponse
+
+        try
+        {
+            var (exitCode, stdout, _) = await RunCliAsync(["status", "--format", "json"], cancellationToken)
+                .ConfigureAwait(false);
+
+            if (exitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(stdout);
+                var root = doc.RootElement;
+
+                var isAuthenticated = root.TryGetProperty("isAuthenticated", out var auth) && auth.GetBoolean();
+                string? email = null;
+                if (root.TryGetProperty("userInfo", out var userInfo) &&
+                    userInfo.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                    userInfo.TryGetProperty("email", out var emailProp))
+                {
+                    email = emailProp.GetString();
+                }
+
+                return new GetAuthStatusResponse
+                {
+                    IsAuthenticated = isAuthenticated,
+                    AuthType = !string.IsNullOrEmpty(_options.CursorToken) ? "api-key" : "interactive",
+                    Email = email,
+                };
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "agent status failed; falling back to ACP connection state");
+        }
+
+        return new GetAuthStatusResponse
         {
             IsAuthenticated = _acpConnection?.IsConnected ?? false,
             AuthType = !string.IsNullOrEmpty(_options.CursorToken) ? "api-key" : "interactive",
-        });
+        };
+    }
+
+    /// <summary>
+    /// Runs the interactive <c>agent login</c> flow. The CLI opens a browser for authentication
+    /// (set the <c>NO_OPEN_BROWSER</c> environment variable to print the URL instead).
+    /// Requires an interactive terminal.
+    /// </summary>
+    public async Task<LoginResult> LoginAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var exitCode = await RunCliInteractiveAsync(["login"], cancellationToken).ConfigureAwait(false);
+        return new LoginResult { Success = exitCode == 0 };
+    }
+
+    /// <summary>Signs out and clears stored authentication via <c>agent logout</c>.</summary>
+    public async Task LogoutAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        await RunCliInteractiveAsync(["logout"], cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -180,7 +235,7 @@ public sealed class CursorClient : IAsyncDisposable
         InProcessMcpServer? mcpToolServer = null;
         if (config.Tools is { Count: > 0 })
         {
-            mcpToolServer = new InProcessMcpServer(config.Tools, _logger);
+            mcpToolServer = new InProcessMcpServer(config.Tools, _logger, config.ToolInvocationTimeout);
             await mcpToolServer.StartAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -188,16 +243,18 @@ public sealed class CursorClient : IAsyncDisposable
         var mcpServers = BuildMcpServerConfigs(config.McpServers, mcpToolServer);
 
         string sessionId;
+        string? selectedModel = config.Model;
 
         if (_acpConnection is not null)
         {
             // Create ACP session on the agent
-            var cwd = _options.Cwd ?? Directory.GetCurrentDirectory();
+            var cwd = config.WorkingDirectory ?? _options.Cwd ?? Directory.GetCurrentDirectory();
             var sessionResult = await _acpConnection.CreateSessionAsync(
                 cwd, mcpServers, config.SystemMessage, config.InfiniteSessions, cancellationToken)
                 .ConfigureAwait(false);
 
             sessionId = sessionResult.SessionId;
+            selectedModel ??= sessionResult.Models?.CurrentModelId;
 
             // Set model if specified
             if (!string.IsNullOrEmpty(config.Model))
@@ -207,6 +264,29 @@ public sealed class CursorClient : IAsyncDisposable
                 {
                     await _acpConnection.SetConfigOptionAsync(
                         sessionId, "model", modelId, cancellationToken).ConfigureAwait(false);
+                    selectedModel = modelId;
+                }
+            }
+
+            // Set reasoning effort if the agent exposes it as a config option.
+            // Current cursor-agent builds only expose "mode" and "model" — effort is
+            // baked into the model id (e.g. "...[effort=high]"), so skip when absent.
+            if (!string.IsNullOrEmpty(config.ReasoningEffort))
+            {
+                var supportsEffort = sessionResult.ConfigOptions?
+                    .Any(o => o.Id.Equals("reasoningEffort", StringComparison.OrdinalIgnoreCase)) ?? false;
+
+                if (supportsEffort)
+                {
+                    await _acpConnection.SetConfigOptionAsync(
+                        sessionId, "reasoningEffort", config.ReasoningEffort, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "Agent does not expose a 'reasoningEffort' config option; ignoring ReasoningEffort='{Effort}'. " +
+                        "Pick a model variant with the desired effort instead.",
+                        config.ReasoningEffort);
                 }
             }
         }
@@ -224,6 +304,9 @@ public sealed class CursorClient : IAsyncDisposable
             acpConnection: _acpConnection, mcpToolServer: mcpToolServer);
 
         _sessions[sessionId] = session;
+
+        // Synthesize the session-start event so pre-registered OnEvent handlers observe it
+        session.EmitSessionStart(selectedModel);
 
         _logger.LogInformation("Created session {SessionId}", sessionId);
         return session;
@@ -252,7 +335,11 @@ public sealed class CursorClient : IAsyncDisposable
         {
             SessionId = sessionId,
             Tools = config.Tools,
+            ToolInvocationTimeout = config.ToolInvocationTimeout,
+            WorkingDirectory = config.WorkingDirectory,
             McpServers = config.McpServers,
+            OnEvent = config.OnEvent,
+            Hooks = config.Hooks,
             OnPermissionRequest = config.OnPermissionRequest,
             OnElicitationRequest = config.OnElicitationRequest,
             OnUserInputRequest = config.OnUserInputRequest,
@@ -262,14 +349,14 @@ public sealed class CursorClient : IAsyncDisposable
         InProcessMcpServer? mcpToolServer = null;
         if (config.Tools is { Count: > 0 })
         {
-            mcpToolServer = new InProcessMcpServer(config.Tools, _logger);
+            mcpToolServer = new InProcessMcpServer(config.Tools, _logger, config.ToolInvocationTimeout);
             await mcpToolServer.StartAsync(cancellationToken).ConfigureAwait(false);
         }
 
         // Build MCP configs and load session via ACP (if connected)
         if (_acpConnection is not null)
         {
-            var cwd = _options.Cwd ?? Directory.GetCurrentDirectory();
+            var cwd = config.WorkingDirectory ?? _options.Cwd ?? Directory.GetCurrentDirectory();
             var mcpServers = BuildMcpServerConfigs(config.McpServers, mcpToolServer);
             await _acpConnection.LoadSessionAsync(sessionId, cwd, mcpServers, cancellationToken)
                 .ConfigureAwait(false);
@@ -501,6 +588,60 @@ public sealed class CursorClient : IAsyncDisposable
         }
 
         return configs;
+    }
+
+    /// <summary>Runs the agent CLI with captured output (non-interactive).</summary>
+    private async Task<(int ExitCode, string StdOut, string StdErr)> RunCliAsync(
+        IReadOnlyList<string> args, CancellationToken cancellationToken)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = ProcessManager.ResolveCliPath(_options),
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var arg in args)
+            psi.ArgumentList.Add(arg);
+
+        if (_options.Environment is not null)
+        {
+            foreach (var kv in _options.Environment)
+                psi.EnvironmentVariables[kv.Key] = kv.Value;
+        }
+
+        using var proc = System.Diagnostics.Process.Start(psi)
+            ?? throw new CursorException($"Failed to start agent CLI: {psi.FileName}");
+
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+        await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+
+        return (proc.ExitCode, await stdoutTask.ConfigureAwait(false), await stderrTask.ConfigureAwait(false));
+    }
+
+    /// <summary>Runs the agent CLI inheriting the parent's console, for interactive flows like login.</summary>
+    private async Task<int> RunCliInteractiveAsync(IReadOnlyList<string> args, CancellationToken cancellationToken)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = ProcessManager.ResolveCliPath(_options),
+            UseShellExecute = false,
+        };
+        foreach (var arg in args)
+            psi.ArgumentList.Add(arg);
+
+        if (_options.Environment is not null)
+        {
+            foreach (var kv in _options.Environment)
+                psi.EnvironmentVariables[kv.Key] = kv.Value;
+        }
+
+        using var proc = System.Diagnostics.Process.Start(psi)
+            ?? throw new CursorException($"Failed to start agent CLI: {psi.FileName}");
+
+        await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        return proc.ExitCode;
     }
 
     /// <summary>Resolves a user-provided model name to a full model ID from the available models.</summary>

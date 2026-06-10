@@ -98,6 +98,11 @@ public partial class ToolExecutionCompleteData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Kind { get; set; }
 
+    /// <summary>Wall-clock duration of the tool execution in milliseconds, when known.</summary>
+    [JsonPropertyName("durationMs")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DurationMs { get; set; }
+
     // ── Backward compatibility ──
 
     /// <summary>Inverse of <see cref="Success"/>. Kept for backward compatibility.</summary>

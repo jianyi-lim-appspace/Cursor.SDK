@@ -106,14 +106,34 @@ internal sealed class AcpConnection : IAsyncDisposable
             _initResult.ProtocolVersion,
             _initResult.AgentCapabilities?.LoadSession ?? false);
 
-        // Authenticate using cursor_login (uses existing login or CURSOR_API_KEY)
-        var authMethodId = _initResult.AuthMethods?.FirstOrDefault()?.Id ?? "cursor_login";
-        await _transport.SendRequestAsync(
-            "authenticate",
-            new AuthenticateParams { MethodId = authMethodId },
-            cancellationToken).ConfigureAwait(false);
+        // When CursorToken is set, prefer an api_key auth method; if none is advertised,
+        // skip authenticate — CURSOR_API_KEY is already in the process environment and the
+        // agent will authenticate implicitly without an interactive cursor_login flow.
+        string? authMethodId;
+        if (_options.CursorToken is { Length: > 0 })
+        {
+            authMethodId = _initResult.AuthMethods?
+                .FirstOrDefault(m => m.Id.Equals("api_key", StringComparison.OrdinalIgnoreCase))
+                ?.Id;
+        }
+        else
+        {
+            authMethodId = _initResult.AuthMethods?.FirstOrDefault()?.Id ?? "cursor_login";
+        }
 
-        _logger.LogDebug("ACP authenticated via {Method}", authMethodId);
+        if (authMethodId is not null)
+        {
+            await _transport.SendRequestAsync(
+                "authenticate",
+                new AuthenticateParams { MethodId = authMethodId },
+                cancellationToken).ConfigureAwait(false);
+
+            _logger.LogDebug("ACP authenticated via {Method}", authMethodId);
+        }
+        else
+        {
+            _logger.LogDebug("ACP skipping authenticate — using CURSOR_API_KEY from environment");
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -176,9 +196,16 @@ internal sealed class AcpConnection : IAsyncDisposable
     }
 
     /// <summary>Sends a prompt and waits for the agent to finish (stop reason returned).</summary>
-    public async Task<SessionPromptResult> PromptAsync(
+    public Task<SessionPromptResult> PromptAsync(
         string sessionId,
         string prompt,
+        CancellationToken cancellationToken = default)
+        => PromptAsync(sessionId, [new ContentBlock { Type = "text", Text = prompt }], cancellationToken);
+
+    /// <summary>Sends a prompt with arbitrary content blocks (text, images) and waits for the agent to finish.</summary>
+    public async Task<SessionPromptResult> PromptAsync(
+        string sessionId,
+        List<ContentBlock> blocks,
         CancellationToken cancellationToken = default)
     {
         EnsureConnected();
@@ -188,7 +215,7 @@ internal sealed class AcpConnection : IAsyncDisposable
             new SessionPromptParams
             {
                 SessionId = sessionId,
-                Prompt = [new ContentBlock { Type = "text", Text = prompt }],
+                Prompt = blocks,
             },
             cancellationToken).ConfigureAwait(false);
     }

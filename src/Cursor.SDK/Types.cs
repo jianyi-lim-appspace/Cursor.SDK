@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Serialization;
 
 namespace Cursor.SDK;
@@ -20,6 +21,15 @@ public sealed class GetAuthStatusResponse
 {
     public bool IsAuthenticated { get; set; }
     public string? AuthType { get; set; }
+
+    /// <summary>Email of the logged-in user, when reported by the CLI.</summary>
+    public string? Email { get; set; }
+}
+
+/// <summary>Result of <see cref="CursorClient.LoginAsync"/>.</summary>
+public sealed class LoginResult
+{
+    public bool Success { get; set; }
 }
 
 // ── Models ───────────────────────────────────────────────────────────────────
@@ -107,9 +117,68 @@ public sealed class InfiniteSessionConfig
     public double? BufferExhaustionThreshold { get; set; }
 }
 
-public sealed class MessageOptions
+public class MessageOptions
 {
     public required string Prompt { get; set; }
+
+    /// <summary>
+    /// Image attachments to include with the prompt. Requires the agent to advertise
+    /// image prompt capability; otherwise <see cref="CursorSession.SendAsync"/> throws.
+    /// </summary>
+    public List<UserMessageAttachment>? Attachments { get; set; }
+
+    /// <summary>
+    /// Optional execution mode to switch to before sending (e.g. "agent", "plan", "ask").
+    /// Note: the mode persists for subsequent messages until changed again.
+    /// </summary>
+    public string? Mode { get; set; }
+
+    public MessageOptions() { }
+
+    [SetsRequiredMembers]
+    protected MessageOptions(MessageOptions other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        Prompt = other.Prompt;
+        Attachments = other.Attachments is null ? null : [.. other.Attachments];
+        Mode = other.Mode;
+    }
+
+    public virtual MessageOptions Clone() => new(this);
+}
+
+/// <summary>An attachment included with a user message. Currently images only.</summary>
+public sealed class UserMessageAttachment
+{
+    /// <summary>MIME type of the attachment (e.g. "image/png").</summary>
+    public string? MediaType { get; set; }
+
+    /// <summary>Raw attachment bytes.</summary>
+    public byte[]? Data { get; set; }
+
+    /// <summary>Optional source path, for diagnostics.</summary>
+    public string? Path { get; set; }
+
+    /// <summary>Creates an attachment from an image file, inferring the MIME type from the extension.</summary>
+    public static UserMessageAttachment FromFile(string path)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        var mediaType = System.IO.Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            _ => throw new ArgumentException($"Unsupported image extension: {path}", nameof(path)),
+        };
+
+        return new UserMessageAttachment
+        {
+            Path = path,
+            MediaType = mediaType,
+            Data = File.ReadAllBytes(path),
+        };
+    }
 }
 
 // ── MCP ──────────────────────────────────────────────────────────────────────

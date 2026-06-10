@@ -9,4 +9,11 @@ public static class PermissionHandler
     /// </summary>
     public static PermissionRequestHandler ApproveAll { get; } = (_, _) =>
         Task.FromResult(new PermissionRequestResult { Kind = PermissionRequestResultKind.Approved });
+
+    /// <summary>
+    /// A <see cref="PermissionRequestHandler"/> that denies every tool call.
+    /// Combine with <c>session.SetModeAsync("plan")</c> or <c>"ask"</c> for read-only sessions.
+    /// </summary>
+    public static PermissionRequestHandler DenyAll { get; } = (_, _) =>
+        Task.FromResult(new PermissionRequestResult { Kind = PermissionRequestResultKind.DeniedByRules });
 }

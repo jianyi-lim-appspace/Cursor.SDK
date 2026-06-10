@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using Cursor.SDK.Acp;
 using Cursor.SDK.Tools;
 using Microsoft.Extensions.AI;
@@ -48,9 +50,13 @@ public sealed class CursorSession : IAsyncDisposable
     private volatile PermissionRequestHandler? _permissionHandler;
     private volatile ElicitationHandler? _elicitationHandler;
     private volatile UserInputHandler? _userInputHandler;
+    private readonly SessionHooks? _hooks;
 
     /// <summary>Host capabilities reported by the agent.</summary>
     public SessionCapabilities Capabilities { get; private set; } = new();
+
+    /// <summary>Slash commands discovered for this session.</summary>
+    public SlashCommandApi Commands { get; }
 
     private ImmutableArray<Action<object>> _eventHandlers = [];
     private readonly object _handlersLock = new();
@@ -58,6 +64,15 @@ public sealed class CursorSession : IAsyncDisposable
     // Event log for GetMessagesAsync
     private readonly List<SessionEvent> _eventLog = [];
     private readonly object _eventLogLock = new();
+
+    // Decoupled event dispatch: the ACP read loop writes events to this channel; a
+    // dedicated loop invokes user handlers so slow handlers can't stall the transport.
+    private readonly Channel<SessionEvent> _eventChannel =
+        Channel.CreateUnbounded<SessionEvent>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly Task _dispatchTask;
+
+    // Tool execution start times, for DurationMs on completion events
+    private readonly ConcurrentDictionary<string, (DateTimeOffset StartedAt, string ToolName)> _toolStartTimes = new();
 
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private int _isDisposed;
@@ -95,10 +110,24 @@ public sealed class CursorSession : IAsyncDisposable
         _permissionHandler = config.OnPermissionRequest;
         _elicitationHandler = config.OnElicitationRequest;
         _userInputHandler = config.OnUserInputRequest;
+        _hooks = config.Hooks;
         CreatedAt = DateTimeOffset.UtcNow;
         UpdatedAt = CreatedAt;
         Model = config.Model;
-        Cwd = clientOptions.Cwd;
+        Cwd = config.WorkingDirectory ?? clientOptions.Cwd;
+        Commands = new SlashCommandApi(this);
+
+        // Pre-registered event handler: sees the SessionStartEvent and everything after
+        if (config.OnEvent is { } onEvent)
+        {
+            lock (_handlersLock)
+                _eventHandlers = _eventHandlers.Add(evt => onEvent((SessionEvent)evt));
+        }
+
+        _dispatchTask = Task.Run(DispatchLoopAsync);
+
+        RunHookFireAndForget(_hooks?.OnSessionStart, new SessionLifecycleContext { SessionId = sessionId },
+            nameof(SessionHooks.OnSessionStart));
 
         // Subscribe to ACP notifications for this session
         if (_acpConnection?.Transport is { } transport)
@@ -154,7 +183,7 @@ public sealed class CursorSession : IAsyncDisposable
         await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await RunTurnAsync(options.Prompt, cancellationToken).ConfigureAwait(false);
+            return await RunTurnAsync(options, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -424,13 +453,25 @@ public sealed class CursorSession : IAsyncDisposable
         }
     }
 
-    /// <summary>Aborts the currently running generation by sending a cancel notification.</summary>
-    public async Task AbortAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Interrupts the currently running generation. The session remains usable —
+    /// send another message to continue the conversation.
+    /// </summary>
+    public async Task InterruptAsync(CancellationToken cancellationToken = default)
     {
         if (_acpConnection is not null)
         {
             await _acpConnection.CancelAsync(SessionId, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Aborts the currently running generation and emits an <see cref="AbortEvent"/>.
+    /// Use <see cref="InterruptAsync"/> to stop the turn without the abort event.
+    /// </summary>
+    public async Task AbortAsync(CancellationToken cancellationToken = default)
+    {
+        await InterruptAsync(cancellationToken).ConfigureAwait(false);
 
         DispatchEvent(new AbortEvent
         {
@@ -444,12 +485,31 @@ public sealed class CursorSession : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _isDisposed, 1) != 0) return;
 
+        // Fire the session-end hook before tearing anything down
+        if (_hooks?.OnSessionEnd is { } onSessionEnd)
+        {
+            try
+            {
+                await onSessionEnd(new SessionLifecycleContext { SessionId = SessionId }, CancellationToken.None)
+                    .WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "OnSessionEnd hook threw");
+            }
+        }
+
         // Unsubscribe from ACP notifications
         if (_acpConnection?.Transport is { } transport)
         {
             transport.OnNotification -= HandleAcpNotification;
             transport.OnRequest -= HandleAcpRequest;
         }
+
+        // Drain the event dispatch loop so queued events reach handlers
+        _eventChannel.Writer.TryComplete();
+        try { await _dispatchTask.ConfigureAwait(false); }
+        catch (Exception ex) { _logger.LogDebug(ex, "Event dispatch loop terminated abnormally"); }
 
         // Stop the in-process MCP server
         if (_mcpToolServer is not null)
@@ -464,9 +524,36 @@ public sealed class CursorSession : IAsyncDisposable
     // ACP turn execution
     // ────────────────────────────────────────────────────────────────────────
 
-    private async Task<string> RunTurnAsync(string prompt, CancellationToken cancellationToken)
+    private async Task<string> RunTurnAsync(MessageOptions options, CancellationToken cancellationToken)
     {
         var messageId = Guid.NewGuid().ToString("N");
+        var prompt = options.Prompt;
+
+        // Prompt rewrite hook
+        if (_hooks?.OnUserPromptSubmitted is { } onPromptSubmitted)
+        {
+            try
+            {
+                var rewritten = await onPromptSubmitted(
+                    new UserPromptSubmittedContext { SessionId = SessionId, Prompt = prompt },
+                    cancellationToken).ConfigureAwait(false);
+                if (rewritten is not null)
+                    prompt = rewritten;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "OnUserPromptSubmitted hook threw; using original prompt");
+            }
+        }
+
+        // Per-message mode switch (persists until changed again)
+        if (!string.IsNullOrEmpty(options.Mode) && _acpConnection is not null)
+        {
+            await _acpConnection.SetConfigOptionAsync(SessionId, "mode", options.Mode, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var blocks = BuildContentBlocks(prompt, options.Attachments);
 
         // Emit user message event
         AppendAndDispatch(new UserMessageEvent
@@ -476,12 +563,26 @@ public sealed class CursorSession : IAsyncDisposable
             Data = new UserMessageData { Content = prompt }
         });
 
+        AppendAndDispatch(new AssistantTurnStartEvent
+        {
+            Id = Guid.NewGuid(),
+            Timestamp = DateTimeOffset.UtcNow,
+            Data = new AssistantTurnStartData { MessageId = messageId }
+        });
+
         try
         {
             // Send prompt via ACP — this blocks until the agent finishes the turn.
             // Streaming updates arrive via HandleAcpNotification during this time.
-            var result = await _acpConnection!.PromptAsync(SessionId, prompt, cancellationToken)
+            var result = await _acpConnection!.PromptAsync(SessionId, blocks, cancellationToken)
                 .ConfigureAwait(false);
+
+            AppendAndDispatch(new AssistantTurnEndEvent
+            {
+                Id = Guid.NewGuid(),
+                Timestamp = DateTimeOffset.UtcNow,
+                Data = new AssistantTurnEndData { MessageId = messageId, StopReason = result.StopReason }
+            });
 
             // Emit idle event when the turn completes
             AppendAndDispatch(new SessionIdleEvent
@@ -494,16 +595,30 @@ public sealed class CursorSession : IAsyncDisposable
         catch (AcpException ex)
         {
             _logger.LogWarning(ex, "ACP prompt error for session {SessionId}", SessionId);
-            AppendAndDispatch(new SessionErrorEvent
+
+            AppendAndDispatch(new AssistantTurnEndEvent
             {
                 Id = Guid.NewGuid(),
                 Timestamp = DateTimeOffset.UtcNow,
-                Data = new SessionErrorData
-                {
-                    ErrorType = "acp_error",
-                    Message = ex.Message,
-                }
+                Data = new AssistantTurnEndData { MessageId = messageId, StopReason = "error" }
             });
+
+            var strategy = await InvokeErrorHookAsync("acp_error", ex.Message, ex, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (strategy != ErrorStrategy.Skip)
+            {
+                AppendAndDispatch(new SessionErrorEvent
+                {
+                    Id = Guid.NewGuid(),
+                    Timestamp = DateTimeOffset.UtcNow,
+                    Data = new SessionErrorData
+                    {
+                        ErrorType = "acp_error",
+                        Message = ex.Message,
+                    }
+                });
+            }
         }
         finally
         {
@@ -511,6 +626,54 @@ public sealed class CursorSession : IAsyncDisposable
         }
 
         return messageId;
+    }
+
+    /// <summary>Builds ACP content blocks for a prompt, validating attachment support.</summary>
+    private List<ContentBlock> BuildContentBlocks(string prompt, List<UserMessageAttachment>? attachments)
+    {
+        var blocks = new List<ContentBlock> { new() { Type = "text", Text = prompt } };
+        if (attachments is not { Count: > 0 }) return blocks;
+
+        var imageSupported = _acpConnection?.AgentCapabilities?.PromptCapabilities?.Image ?? false;
+        if (!imageSupported)
+            throw new CursorException("The agent does not support image attachments (promptCapabilities.image is false).");
+
+        foreach (var attachment in attachments)
+        {
+            if (attachment.Data is null || attachment.MediaType is null)
+                throw new CursorException("Attachment requires both Data and MediaType. Use UserMessageAttachment.FromFile().");
+
+            blocks.Add(new ContentBlock
+            {
+                Type = "image",
+                MimeType = attachment.MediaType,
+                Data = Convert.ToBase64String(attachment.Data),
+            });
+        }
+
+        return blocks;
+    }
+
+    private async Task<ErrorStrategy?> InvokeErrorHookAsync(
+        string errorType, string message, Exception? exception, CancellationToken cancellationToken)
+    {
+        if (_hooks?.OnErrorOccurred is not { } onError) return null;
+
+        try
+        {
+            return await onError(new SessionErrorContext
+            {
+                SessionId = SessionId,
+                ErrorType = errorType,
+                Message = message,
+                Exception = exception,
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "OnErrorOccurred hook threw");
+            return null;
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -590,6 +753,16 @@ public sealed class CursorSession : IAsyncDisposable
                     arguments = ExtractToolArguments(update);
                 }
 
+                _toolStartTimes[toolCallId] = (now, toolName);
+
+                RunHookFireAndForget(_hooks?.OnPreToolUse, new PreToolUseContext
+                {
+                    SessionId = SessionId,
+                    ToolCallId = toolCallId,
+                    ToolName = toolName,
+                    Arguments = arguments,
+                }, nameof(SessionHooks.OnPreToolUse));
+
                 AppendAndDispatch(new ToolExecutionStartEvent
                 {
                     Id = Guid.NewGuid(),
@@ -614,7 +787,23 @@ public sealed class CursorSession : IAsyncDisposable
                 var title = GetString(update, "title");
                 var toolKind = GetString(update, "kind");
 
-                if (status is "completed" or "failed")
+                if (status is "in_progress" or "pending")
+                {
+                    AppendAndDispatch(new ToolExecutionProgressEvent
+                    {
+                        Id = Guid.NewGuid(),
+                        Timestamp = now,
+                        Ephemeral = true,
+                        Data = new ToolExecutionProgressData
+                        {
+                            ToolCallId = toolCallId,
+                            ToolName = title,
+                            Status = status,
+                            Content = ExtractToolCallContent(update),
+                        },
+                    });
+                }
+                else if (status is "completed" or "failed")
                 {
                     var succeeded = status == "completed";
 
@@ -674,6 +863,24 @@ public sealed class CursorSession : IAsyncDisposable
                     if (IsMcpGenericTitle(resolvedName))
                         resolvedName = ExtractMcpToolNameFromTitle(resolvedName) ?? resolvedName;
 
+                    double? durationMs = null;
+                    if (_toolStartTimes.TryRemove(toolCallId, out var started))
+                    {
+                        durationMs = (now - started.StartedAt).TotalMilliseconds;
+                        resolvedName ??= started.ToolName;
+                    }
+
+                    RunHookFireAndForget(_hooks?.OnPostToolUse, new PostToolUseContext
+                    {
+                        SessionId = SessionId,
+                        ToolCallId = toolCallId,
+                        ToolName = resolvedName,
+                        Success = succeeded,
+                        DurationMs = durationMs,
+                        Result = result?.Content,
+                        ErrorMessage = error?.Message,
+                    }, nameof(SessionHooks.OnPostToolUse));
+
                     AppendAndDispatch(new ToolExecutionCompleteEvent
                     {
                         Id = Guid.NewGuid(),
@@ -686,6 +893,7 @@ public sealed class CursorSession : IAsyncDisposable
                             Result = result,
                             Error = error,
                             Kind = toolKind,
+                            DurationMs = durationMs,
                         },
                     });
                 }
@@ -775,6 +983,8 @@ public sealed class CursorSession : IAsyncDisposable
                     }
                 }
 
+                Commands.Update(commands);
+
                 AppendAndDispatch(new CommandsChangedEvent
                 {
                     Id = Guid.NewGuid(),
@@ -828,6 +1038,48 @@ public sealed class CursorSession : IAsyncDisposable
 
     private async Task<object?> HandlePermissionRequest(JsonRpcMessage request)
     {
+        // Extract tool call info for the event pair
+        string? evtToolName = null, evtToolCallId = null, evtKind = null;
+        if (request.Params is { } pInfo && pInfo.TryGetProperty("toolCall", out var tcInfo))
+        {
+            evtToolName = tcInfo.TryGetProperty("title", out var t) ? t.GetString() : null;
+            evtToolCallId = tcInfo.TryGetProperty("toolCallId", out var tid2) ? tid2.GetString() : null;
+            evtKind = tcInfo.TryGetProperty("kind", out var k2) ? k2.GetString() : null;
+        }
+
+        AppendAndDispatch(new PermissionRequestedEvent
+        {
+            Id = Guid.NewGuid(),
+            Timestamp = DateTimeOffset.UtcNow,
+            Ephemeral = true,
+            Data = new PermissionRequestedData
+            {
+                ToolCallId = evtToolCallId,
+                ToolName = evtToolName,
+                Kind = evtKind,
+            },
+        });
+
+        var outcome = await ResolvePermissionAsync(request).ConfigureAwait(false);
+
+        AppendAndDispatch(new PermissionCompletedEvent
+        {
+            Id = Guid.NewGuid(),
+            Timestamp = DateTimeOffset.UtcNow,
+            Ephemeral = true,
+            Data = new PermissionCompletedData
+            {
+                ToolCallId = evtToolCallId,
+                ToolName = evtToolName,
+                Outcome = outcome.Approved ? "approved" : "denied",
+            },
+        });
+
+        return outcome.Result;
+    }
+
+    private async Task<(bool Approved, object? Result)> ResolvePermissionAsync(JsonRpcMessage request)
+    {
         var handler = _permissionHandler;
         if (handler is null || handler == PermissionHandler.ApproveAll)
         {
@@ -841,14 +1093,14 @@ public sealed class CursorSession : IAsyncDisposable
                     {
                         var optionId = opt.TryGetProperty("optionId", out var oid)
                             ? oid.GetString() ?? "" : "";
-                        return new PermissionOutcomeResult
+                        return (true, new PermissionOutcomeResult
                         {
                             Outcome = new PermissionOutcome
                             {
                                 OutcomeKind = "selected",
                                 OptionId = optionId,
                             },
-                        };
+                        });
                     }
                 }
             }
@@ -880,22 +1132,22 @@ public sealed class CursorSession : IAsyncDisposable
                 var optKind = opt.TryGetProperty("kind", out var k) ? k.GetString() : null;
                 if (optKind == targetKind)
                 {
-                    return new PermissionOutcomeResult
+                    return (approved, new PermissionOutcomeResult
                     {
                         Outcome = new PermissionOutcome
                         {
                             OutcomeKind = "selected",
                             OptionId = opt.TryGetProperty("optionId", out var oid) ? oid.GetString() ?? "" : "",
                         },
-                    };
+                    });
                 }
             }
         }
 
-        return new PermissionOutcomeResult
+        return (false, new PermissionOutcomeResult
         {
             Outcome = new PermissionOutcome { OutcomeKind = "dismissed" },
-        };
+        });
     }
 
     private async Task<object?> HandleElicitationRequest(JsonRpcMessage request)
@@ -969,15 +1221,50 @@ public sealed class CursorSession : IAsyncDisposable
             }
         }
 
+        AppendAndDispatch(new UserInputRequestedEvent
+        {
+            Id = Guid.NewGuid(),
+            Timestamp = DateTimeOffset.UtcNow,
+            Ephemeral = true,
+            Data = new UserInputRequestedData
+            {
+                Question = userRequest.Question,
+                Choices = userRequest.Choices,
+                AllowFreeform = userRequest.AllowFreeform,
+            },
+        });
+
         try
         {
             var result = await handler(userRequest, new UserInputInvocation { SessionId = SessionId })
                 .ConfigureAwait(false);
+
+            AppendAndDispatch(new UserInputCompletedEvent
+            {
+                Id = Guid.NewGuid(),
+                Timestamp = DateTimeOffset.UtcNow,
+                Ephemeral = true,
+                Data = new UserInputCompletedData
+                {
+                    Answer = result.Answer,
+                    WasFreeform = result.WasFreeform,
+                },
+            });
+
             return new { answer = result.Answer, wasFreeform = result.WasFreeform };
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "User input handler threw; returning null answer");
+
+            AppendAndDispatch(new UserInputCompletedEvent
+            {
+                Id = Guid.NewGuid(),
+                Timestamp = DateTimeOffset.UtcNow,
+                Ephemeral = true,
+                Data = new UserInputCompletedData { Answer = null, WasFreeform = false },
+            });
+
             return new { answer = (string?)null };
         }
     }
@@ -1094,16 +1381,57 @@ public sealed class CursorSession : IAsyncDisposable
         DispatchEvent(evt);
     }
 
-    private void DispatchEvent(SessionEvent evt)
+    private void DispatchEvent(SessionEvent evt) => _eventChannel.Writer.TryWrite(evt);
+
+    /// <summary>
+    /// Dedicated dispatch loop: drains the event channel and invokes user handlers,
+    /// so slow handlers never stall the ACP transport read loop.
+    /// </summary>
+    private async Task DispatchLoopAsync()
     {
-        var handlers = _eventHandlers;
-        foreach (var handler in handlers)
+        await foreach (var evt in _eventChannel.Reader.ReadAllAsync().ConfigureAwait(false))
         {
-            try { handler(evt); }
-            catch (Exception ex)
+            var handlers = _eventHandlers;
+            foreach (var handler in handlers)
             {
-                _logger.LogDebug(ex, "Exception in session event handler");
+                try { handler(evt); }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Exception in session event handler");
+                }
             }
         }
+    }
+
+    /// <summary>Synthesizes the session-start event so pre-registered handlers observe it.</summary>
+    internal void EmitSessionStart(string? selectedModel)
+    {
+        AppendAndDispatch(new SessionStartEvent
+        {
+            Id = Guid.NewGuid(),
+            Timestamp = DateTimeOffset.UtcNow,
+            Data = new SessionStartData
+            {
+                SessionId = SessionId,
+                Producer = "cursor-sdk",
+                SelectedModel = selectedModel,
+            },
+        });
+    }
+
+    /// <summary>Runs an observational hook without blocking the caller.</summary>
+    private void RunHookFireAndForget<TContext>(
+        Func<TContext, CancellationToken, Task>? hook, TContext context, string hookName)
+    {
+        if (hook is null) return;
+
+        _ = Task.Run(async () =>
+        {
+            try { await hook(context, CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "{Hook} hook threw", hookName);
+            }
+        });
     }
 }
